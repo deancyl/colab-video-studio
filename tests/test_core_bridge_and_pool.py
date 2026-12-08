@@ -1,0 +1,158 @@
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+TOOL_ROOT = Path(__file__).resolve().parent.parent
+SRC_DIR = TOOL_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from core.bridge_adapter import ColabBridgeAdapter  # noqa: E402
+from core.runtime_pool import (  # noqa: E402
+    AccountConflictError,
+    RuntimePoolMixin,
+    validate_mode_and_accounts,
+)
+from core.storage_utils import atomic_write_json, safe_read_json, sanitize_filename  # noqa: E402
+
+
+class _FakeAdapter:
+    def __init__(self) -> None:
+        self.create_calls: List[Dict[str, Any]] = []
+        self.stop_calls: List[Dict[str, Any]] = []
+        self.exec_calls: List[Dict[str, Any]] = []
+        self.force_no_gpu = False
+        self.timeout_once_then_adopt = False
+        self.low_ccu_map: Dict[str, float] = {}
+
+    def list_accounts(self, refresh_usage: bool = False) -> Dict[str, Any]:
+        return {"accounts": []}
+
+    def list_runtimes(self, account: Optional[str] = None, sync_remote: bool = True) -> Dict[str, Any]:
+        return {"runtimes": []}
+
+    def probe_account_eligibility(self, account: str, gpu: str = "T4") -> Dict[str, Any]:
+        bal = self.low_ccu_map.get(account, 100.0)
+        return {"ok": True, "account": account, "gpu_eligible": True, "assignments_count": 0, "ccu_balance": bal}
+
+    def create_runtime(self, *, account: str, session_name: str, gpu: Optional[str] = None, high_mem: bool = False, fallback_gpus=None):
+        self.create_calls.append({"account": account, "session_name": session_name, "gpu": gpu, "fallback_gpus": fallback_gpus})
+        if self.timeout_once_then_adopt:
+            self.timeout_once_then_adopt = False
+            raise RuntimeError("timed out calling assign")
+        if gpu == "L4" and fallback_gpus and "T4" in fallback_gpus:
+            return {"ok": True, "account": account, "session_name": session_name, "gpu": "T4", "hardware_fallback": {"from": "L4", "to": "T4"}}
+        return {"ok": True, "account": account, "session_name": session_name, "gpu": gpu or "T4"}
+
+    def adopt_runtime(self, *, account: str, session_name: str, gpu: str = "T4") -> Dict[str, Any]:
+        return {"ok": True, "adopted": True, "account": account, "session_name": session_name, "hardware": gpu}
+
+    def stop_runtime(self, *, account: str, session_name: Optional[str] = None, stop_all_for_account: bool = False):
+        self.stop_calls.append({"account": account, "session_name": session_name, "stop_all": stop_all_for_account})
+        return {"ok": True}
+
+    def exec_code(self, **kwargs: Any) -> Dict[str, Any]:
+        self.exec_calls.append(kwargs)
+        payload = {"ready": True, "has_gpu": not self.force_no_gpu, "gpus": [] if self.force_no_gpu else ["GPU 0: Tesla T4"]}
+        return {"ok": True, "stdout": json.dumps(payload), "stderr": ""}
+
+
+class _DummyPool(RuntimePoolMixin):
+    def __init__(self, adapter: Any, jobs_dir: Path) -> None:
+        self._init_runtime_pool(adapter=adapter, jobs_dir=jobs_dir, session_prefix="ve", pro_assign_retry_delays_sec=(0.01,))
+
+
+class TestCoreBridgeAndPool(unittest.TestCase):
+    def test_validate_mode_and_accounts_strict_isolation(self) -> None:
+        tiers = {"free_a": "free", "pro_a": "pro"}
+        free_ok = validate_mode_and_accounts(mode="free", accounts=["free_a"], account_tiers=tiers, gpu="A100", high_mem=True)
+        self.assertEqual(free_ok["gpu"], "T4")
+        self.assertFalse(free_ok["high_mem"])
+        with self.assertRaises(ValueError):
+            validate_mode_and_accounts(mode="free", accounts=["free_a", "pro_a"], account_tiers=tiers)
+        with self.assertRaises(ValueError):
+            validate_mode_and_accounts(mode="pro", accounts=["free_a"], account_tiers=tiers, gpu="L4")
+
+    def test_storage_atomic_corrupted_backup_and_reserved_names(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "test.json"
+            atomic_write_json(p, {"ok": True, "name": "示例"})
+            self.assertEqual(safe_read_json(p), {"ok": True, "name": "示例"})
+            p.write_text("\ufeff{\"bom\": 1}", encoding="utf-8")
+            self.assertEqual(safe_read_json(p), {"bom": 1})
+            p.write_text("{corrupt", encoding="utf-8")
+            self.assertIsNone(safe_read_json(p))
+            backups = list(Path(td).glob("test.json.corrupted.*"))
+            self.assertEqual(len(backups), 1)
+
+        self.assertTrue(sanitize_filename("CON.mp4").startswith("_"))
+        self.assertTrue(sanitize_filename("nul").startswith("_"))
+        self.assertNotIn("..", sanitize_filename("a:b/c*?.mp4"))
+
+    def test_adapter_health_and_pro_fallback_ccu_guard_adopt(self) -> None:
+        adapter_real = ColabBridgeAdapter(base_dir=TOOL_ROOT)
+        health = adapter_real.health_check()
+        self.assertIn("mode", health)
+
+        with tempfile.TemporaryDirectory() as td:
+            fa = _FakeAdapter()
+            fa.low_ccu_map = {"pro_low": 5.0, "pro_ok": 80.0}
+            pool = _DummyPool(fa, Path(td))
+            jid = "ve_test_job1"
+            pool._jobs[jid] = {
+                "job_id": jid,
+                "mode": "pro",
+                "gpu": "L4",
+                "high_mem": False,
+                "accounts": ["pro_low", "pro_ok"],
+                "state": "running",
+            }
+            acct, sess, eff_gpu, fb = pool.acquire_pro_session(
+                jid, threading.Event(), fallback_gpus=["T4"], min_ccu_guard=15.0
+            )
+            self.assertEqual(acct, "pro_ok")
+            self.assertEqual(eff_gpu, "T4")
+            self.assertEqual(fb, {"from": "L4", "to": "T4"})
+            self.assertTrue(sess.startswith("ve-pro-"))
+
+            # Timeout triggers adopt_runtime without looping into wasted duplicate cards
+            fa2 = _FakeAdapter()
+            fa2.timeout_once_then_adopt = True
+            pool2 = _DummyPool(fa2, Path(td))
+            pool2._jobs[jid] = {"job_id": jid, "mode": "pro", "gpu": "L4", "high_mem": False, "accounts": ["pro_ok"], "state": "running"}
+            acct2, _, eff2, _ = pool2.acquire_pro_session(jid, threading.Event(), fallback_gpus=["T4"])
+            self.assertEqual(acct2, "pro_ok")
+            self.assertEqual(eff2, "L4")
+
+            # No-GPU CPU runtime returned in Pro mode must immediately stop_runtime
+            fa3 = _FakeAdapter()
+            fa3.force_no_gpu = True
+            pool3 = _DummyPool(fa3, Path(td))
+            pool3._jobs[jid] = {"job_id": jid, "mode": "pro", "gpu": "T4", "high_mem": False, "accounts": ["pro_ok"], "state": "running"}
+            with self.assertRaises(RuntimeError):
+                pool3.acquire_pro_session(jid, threading.Event())
+            self.assertTrue(any(c["account"] == "pro_ok" and c["stop_all"] for c in fa3.stop_calls))
+
+    def test_load_existing_jobs_detects_nested_item_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            jobs_root = Path(td)
+            jdir = jobs_root / "ve_20261208_000001"
+            (jdir / "items" / "item_0000").mkdir(parents=True, exist_ok=True)
+            atomic_write_json(jdir / "items" / "item_0000" / "manifest.json", {"chunks": []})
+            atomic_write_json(jdir / "job.json", {"job_id": "ve_20261208_000001", "state": "running"})
+
+            pool = _DummyPool(_FakeAdapter(), jobs_root)
+            loaded = pool.get_job("ve_20261208_000001")
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded["state"], "paused")
+            self.assertIn("已保存切片断点", loaded["status_text"])
+
+
+if __name__ == "__main__":
+    unittest.main()

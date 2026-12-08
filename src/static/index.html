@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Colab Video Studio</title>
+  <link rel="stylesheet" href="/static/styles.css?v=1">
+</head>
+<body class="ui-simple">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">VE</div>
+      <div>
+        <h1 class="brand-title">Colab Video Studio</h1>
+        <p class="brand-sub">云端视频降噪 · 超分 4K · 60fps 补帧工作台</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button type="button" id="btnUiModeToggle" class="btn small" title="切换极简模式与专业参数模式">极简模式 · 切专业</button>
+      <span id="bridgePill" class="pill pro-only-control">Bridge 检测中...</span>
+      <span id="ffmpegPill" class="pill pro-only-control">FFmpeg 检测中...</span>
+      <span id="enginePill" class="pill pro-only-control">引擎加载中...</span>
+      <button type="button" id="btnRefreshAccounts" class="btn small pro-only-control">刷新账号</button>
+      <button type="button" id="btnAddAccount" class="btn small">+ 绑定账号</button>
+      <button type="button" id="btnOpenOutputs" class="btn small">打开输出目录</button>
+      <button type="button" id="btnShutdown" class="btn small danger">安全退出</button>
+    </div>
+  </header>
+
+  <div id="readinessBar" class="readiness-bar pro-only-control" role="status" aria-live="polite">
+    <div class="readiness-item">
+      <span class="ready-dot" id="readyAccountDot"></span>
+      <span id="readyAccountText">① Google 账号检测中...</span>
+    </div>
+    <div class="readiness-item">
+      <span class="ready-dot" id="readyBridgeDot"></span>
+      <span id="readyBridgeText">② Colab 通道检测中...</span>
+    </div>
+    <div class="readiness-item">
+      <span class="ready-dot" id="readyMediaDot"></span>
+      <span id="readyMediaText">③ FFmpeg &amp; 增强引擎检测中...</span>
+    </div>
+  </div>
+
+  <div id="restartBanner" class="alert-box warn sticky-banner" hidden role="status" aria-live="polite">
+    <div class="banner-row">
+      <span>⚠️ 检测到后台服务运行的是旧版本代码，磁盘已有更新。请安全退出并重新启动桌面端。</span>
+      <button type="button" id="btnBannerShutdown" class="btn small danger">一键安全退出以重启</button>
+    </div>
+  </div>
+
+  <div id="autoResumeBanner" class="alert-box free sticky-banner" hidden role="status" aria-live="polite">
+    <div class="banner-row">
+      <span id="autoResumeText">🔄 检测到上次未完成的断点任务（已保存切片进度），可一键继续增强。</span>
+      <div class="banner-actions">
+        <button type="button" id="btnAutoResumeNow" class="btn small primary">立即断点续跑</button>
+        <button type="button" id="btnAutoResumeDismiss" class="btn small">暂不处理</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="simpleConfigBar" class="simple-config-bar" role="region" aria-label="当前算力与增强方案摘要">
+    <div class="simple-config-left">
+      <span id="simpleConfigSummary" class="simple-config-summary">Free T4 免费模式 · 降噪+超分+补帧 (2x · 60fps) · 自动场景</span>
+    </div>
+    <button type="button" id="btnToggleSimpleConfig" class="btn xs" aria-expanded="false">调整配置</button>
+  </div>
+
+  <main class="workspace">
+    <aside class="sidebar">
+      <section class="card compact-card" aria-labelledby="compute-heading">
+        <div class="card-header compact-header">
+          <h2 id="compute-heading" class="card-title">算力与账号</h2>
+          <button type="button" id="btnPoolRefresh" class="btn xs">刷新</button>
+        </div>
+
+        <fieldset class="clean-fieldset">
+          <legend class="visually-hidden">选择算力运行模式</legend>
+          <div class="mode-tabs">
+            <div class="mode-option">
+              <input type="radio" id="modeFree" name="compute_mode" value="free" class="visually-hidden" checked>
+              <label for="modeFree">
+                <span class="mode-title">纯 Free</span>
+                <span class="mode-desc">T4 并发切片 · 零扣费</span>
+              </label>
+            </div>
+            <div class="mode-option">
+              <input type="radio" id="modePro" name="compute_mode" value="pro" class="visually-hidden">
+              <label for="modePro">
+                <span class="mode-title">纯 Pro</span>
+                <span class="mode-desc">L4/A100 · 高速直出</span>
+              </label>
+            </div>
+          </div>
+        </fieldset>
+
+        <div id="modeNotice" class="info-capsule free" role="status" aria-live="polite">
+          免费模式隔离：仅勾选 Free 账号并锁死 T4，多号可并行抢片接力，绝不误扣 Pro CCU。
+        </div>
+
+        <div class="field compact-field">
+          <div class="field-inline-head">
+            <span class="field-label">可用账号</span>
+            <span id="accountSyncStatus" class="hint" role="status" aria-live="polite"></span>
+          </div>
+          <div id="accountList" class="account-list scroller"></div>
+        </div>
+
+        <div class="field compact-field" id="freePolicyBox">
+          <div class="two-col-tight">
+            <div>
+              <label for="waitPolicySelect" class="field-label">T4 抢卡策略</label>
+              <select id="waitPolicySelect">
+                <option value="balanced_15m" selected>温和守卡 15m（推荐）</option>
+                <option value="fast_3m">快速重试 3m</option>
+                <option value="persistent">长守望不限</option>
+              </select>
+            </div>
+            <div class="pro-only-control">
+              <label for="veChunkSecInput" class="field-label">切片时长(秒)</label>
+              <input type="number" id="veChunkSecInput" value="10" min="4" max="30" step="1">
+            </div>
+          </div>
+        </div>
+
+        <div class="field compact-field" id="proGpuBox" hidden>
+          <div class="two-col-tight">
+            <div>
+              <label for="gpuSelect" class="field-label">Pro GPU（自动回退 T4）</label>
+              <select id="gpuSelect">
+                <option value="L4" selected>L4 GPU (24GB · 推荐)</option>
+                <option value="A100">A100 GPU (极速)</option>
+                <option value="T4">T4 GPU (省 CCU)</option>
+                <option value="G4">G4 GPU</option>
+                <option value="H100">H100 GPU</option>
+              </select>
+            </div>
+            <div>
+              <label for="minCcuGuardInput" class="field-label">CCU 止损底线</label>
+              <input type="number" id="minCcuGuardInput" value="15" min="0" max="500" step="1">
+            </div>
+          </div>
+          <div class="check-row" style="margin-top:8px;">
+            <label class="inline-check" for="highMemCheck">
+              <input type="checkbox" id="highMemCheck">
+              <span>高内存 (High-RAM)</span>
+            </label>
+            <label class="inline-check" for="proAutoStopCheck" title="关闭则在完成后保留 3 分钟热机方便连续增强下一条，期间可随时手动停止">
+              <input type="checkbox" id="proAutoStopCheck">
+              <span>完片立即停机</span>
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <section class="card compact-card" aria-labelledby="enhance-heading">
+        <div class="card-header compact-header">
+          <h2 id="enhance-heading" class="card-title">增强管线与画质</h2>
+          <span class="badge-muted">denoise → sr → vfi</span>
+        </div>
+
+        <div class="field">
+          <span class="field-label">启用环节（支持任意 1~3 项组合）</span>
+          <div class="ve-task-pills">
+            <label class="ve-task-pill" for="veTaskDenoise">
+              <input type="checkbox" id="veTaskDenoise" value="denoise" checked>
+              <span>降噪 Denoise</span>
+            </label>
+            <label class="ve-task-pill" for="veTaskSr">
+              <input type="checkbox" id="veTaskSr" value="sr" checked>
+              <span>超分 SR</span>
+            </label>
+            <label class="ve-task-pill" for="veTaskVfi">
+              <input type="checkbox" id="veTaskVfi" value="vfi" checked>
+              <span>补帧 RIFE</span>
+            </label>
+          </div>
+          <div class="ve-quick-presets">
+            <button type="button" class="btn xs ve-preset-chip" data-tasks="denoise,sr,vfi">三合一全套</button>
+            <button type="button" class="btn xs ve-preset-chip" data-tasks="sr">仅超分</button>
+            <button type="button" class="btn xs ve-preset-chip" data-tasks="vfi">仅 60fps 补帧</button>
+            <button type="button" class="btn xs ve-preset-chip" data-tasks="denoise,sr">降噪+超分</button>
+          </div>
+        </div>
+
+        <div class="two-col-tight" style="margin-top:10px;">
+          <div class="field" style="margin:0;">
+            <label for="veSceneSelect" class="field-label">画面场景</label>
+            <select id="veSceneSelect">
+              <option value="auto" selected>自动侦测（推荐）</option>
+              <option value="real">写实/实拍 Real</option>
+              <option value="anime">动漫/二次元 Anime</option>
+              <option value="lowlight_old">夜景/老片噪点</option>
+              <option value="screen">录屏/文字界面</option>
+              <option value="general">通用混剪 General</option>
+            </select>
+          </div>
+          <div class="field" style="margin:0;">
+            <label for="veQualitySelect" class="field-label">画质档位</label>
+            <select id="veQualitySelect">
+              <option value="fast">极速预览</option>
+              <option value="balanced" selected>均衡推荐</option>
+              <option value="hq">精细高画质</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="two-col-tight" style="margin-top:10px;">
+          <div class="field" style="margin:0;">
+            <label for="veScaleSelect" class="field-label">超分倍率</label>
+            <select id="veScaleSelect">
+              <option value="2" selected>2× (推荐 1080p→4K)</option>
+              <option value="4">4× 超高倍</option>
+            </select>
+          </div>
+          <div class="field" style="margin:0;">
+            <label for="veFpsSelect" class="field-label">目标帧率 (VFI)</label>
+            <select id="veFpsSelect">
+              <option value="60" selected>自适应补至 60fps</option>
+              <option value="0">按固定 2× 倍频</option>
+              <option value="120">极高帧率 120fps</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="pro-only-control" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);">
+          <div class="two-col-tight">
+            <div class="field" style="margin:0;">
+              <label for="veSrModelSelect" class="field-label">强制超分模型</label>
+              <select id="veSrModelSelect">
+                <option value="" selected>跟随场景自动推荐</option>
+                <option value="RealESRGAN_x2plus">RealESRGAN_x2plus</option>
+                <option value="RealESRGAN_x4plus">RealESRGAN_x4plus</option>
+                <option value="RealESRGAN_x4plus_anime_6B">RealESRGAN_x4plus_anime_6B</option>
+                <option value="realesr-general-x4v3">realesr-general-x4v3</option>
+              </select>
+            </div>
+            <div class="field" style="margin:0;">
+              <label for="veDenoiseSelect" class="field-label">降噪引擎</label>
+              <select id="veDenoiseSelect">
+                <option value="auto" selected>自动 (SCUNet / FFmpeg)</option>
+                <option value="scunet">SCUNet AI 降噪</option>
+                <option value="ffmpeg">FFmpeg hqdn3d 轻量</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="two-col-tight" style="margin-top:8px;">
+            <div class="field" style="margin:0;">
+              <label for="veCodecSelect" class="field-label">输出编码（对比推荐 H.264）</label>
+              <select id="veCodecSelect">
+                <option value="h264" selected>H.264 (NVENC/x264 · 全端兼容)</option>
+                <option value="hevc">H.265 HEVC (高压缩)</option>
+              </select>
+            </div>
+            <div class="field" style="margin:0;">
+              <label for="veCrfInput" class="field-label">画质 CRF (14~26)</label>
+              <input type="number" id="veCrfInput" value="18" min="12" max="30" step="1">
+            </div>
+          </div>
+
+          <div class="check-row" style="margin-top:8px;">
+            <label class="inline-check" for="veKeepAudioCheck">
+              <input type="checkbox" id="veKeepAudioCheck" checked>
+              <span>无损保留原音轨</span>
+            </label>
+            <label class="inline-check" for="veForceChunkCheck">
+              <input type="checkbox" id="veForceChunkCheck">
+              <span>强制切片执行</span>
+            </label>
+          </div>
+        </div>
+      </section>
+    </aside>
+
+    <section class="main-stage" id="veRoot">
+      <div class="studio-columns">
+        <div class="studio-left-col">
+          <section class="card ve-upload-card" aria-labelledby="ve-input-heading">
+            <div class="card-header">
+              <div>
+                <h2 id="ve-input-heading" class="card-title">视频输入与场景侦测</h2>
+                <p class="brand-sub">支持本机零拷贝选片（免复制 GB 级原片）及拖拽上传 / `.zip` 批处理</p>
+              </div>
+              <div class="banner-actions">
+                <button type="button" id="veBtnPickLocal" class="btn small primary">📂 从电脑选视频（免拷贝）</button>
+                <label for="veFileInput" class="btn small">上传/批处理包</label>
+                <input type="file" id="veFileInput" class="visually-hidden" accept=".mp4,.mkv,.mov,.webm,.avi,.m4v,.ts,.zip" multiple>
+              </div>
+            </div>
+
+            <div id="veDropzone" class="ve-dropzone" tabindex="0" role="button" aria-label="点击选择或拖拽视频文件至此">
+              <div class="ve-dropzone-title">将视频或 `.zip` 批量压缩包拖到这里，或点击上方按钮导入</div>
+              <div class="hint" style="margin:4px 0 0;">选入后自动调用本地 FFmpeg + 视觉特征识别真实场景并推荐模型</div>
+            </div>
+
+            <div id="veQueueList" class="ve-queue-list"></div>
+
+            <div class="ve-launch-bar">
+              <div id="vePreflightSummary" class="hint" style="margin:0;">尚未添加视频，请先导入至少 1 个文件。</div>
+              <button type="button" id="veBtnStart" class="btn primary" disabled>🚀 开始云端增强</button>
+            </div>
+          </section>
+
+          <section id="veCompareCard" class="card ve-compare-card" hidden aria-labelledby="ve-compare-heading">
+            <div class="card-header">
+              <div>
+                <h2 id="ve-compare-heading" class="card-title">🔍 增强前后双视频同步对比</h2>
+                <p id="veCompareMeta" class="brand-sub">-</p>
+              </div>
+              <div class="banner-actions">
+                <div class="ve-seg-group" role="group" aria-label="对比模式">
+                  <button type="button" class="btn xs ve-cmp-mode active" data-cmp-mode="split">卷帘分屏</button>
+                  <button type="button" class="btn xs ve-cmp-mode" data-cmp-mode="side">并排同步</button>
+                </div>
+                <div class="ve-seg-group" role="group" aria-label="倍速">
+                  <button type="button" class="btn xs ve-speed-btn" data-rate="0.25">0.25×</button>
+                  <button type="button" class="btn xs ve-speed-btn" data-rate="0.5">0.5×</button>
+                  <button type="button" class="btn xs ve-speed-btn active" data-rate="1">1×</button>
+                </div>
+                <button type="button" id="veBtnHoldBefore" class="btn xs">👁 按住看原片 (空格)</button>
+                <a id="veBtnDownloadOut" class="btn xs primary" href="#" download>下载成品</a>
+              </div>
+            </div>
+
+            <div id="veBatchSwitchBar" class="ve-batch-tabs" hidden></div>
+
+            <div id="veCompareViewport" class="ve-compare-viewport" data-cmp-mode="split">
+              <div id="veStageSplit" class="ve-stage-split">
+                <div class="ve-video-layer ve-layer-after">
+                  <video id="veVideoAfter" class="ve-video-el" playsinline preload="metadata" muted></video>
+                </div>
+                <div id="veBeforeClipLayer" class="ve-video-layer ve-layer-before">
+                  <video id="veVideoBefore" class="ve-video-el" playsinline preload="metadata" muted></video>
+                </div>
+                <div id="veDividerLine" class="ve-divider-line" aria-hidden="true"></div>
+                <span class="ve-tag ve-tag-left" id="veTagBefore">原片 BEFORE</span>
+                <span class="ve-tag ve-tag-right" id="veTagAfter">增强 AFTER</span>
+              </div>
+
+              <div id="veStageSide" class="ve-stage-side" hidden>
+                <div class="ve-side-pane">
+                  <video id="veVideoBeforeSide" class="ve-video-el" playsinline preload="metadata" muted></video>
+                  <span class="ve-tag ve-tag-left">原片 BEFORE</span>
+                </div>
+                <div class="ve-side-pane">
+                  <video id="veVideoAfterSide" class="ve-video-el" playsinline preload="metadata" muted></video>
+                  <span class="ve-tag ve-tag-right">增强 AFTER</span>
+                </div>
+              </div>
+            </div>
+
+            <div id="veSplitSliderRow" class="ve-slider-row">
+              <label for="veCompareSlider" class="hint" style="margin:0;white-space:nowrap;">分屏线</label>
+              <input type="range" id="veCompareSlider" min="0" max="100" value="50" step="0.5" aria-label="调整原片与增强成片分屏对比位置">
+            </div>
+
+            <div class="ve-player-controls">
+              <button type="button" id="veBtnPlayToggle" class="btn small primary">▶ 同步播放</button>
+              <input type="range" id="veSeekSlider" min="0" max="100" value="0" step="0.05" aria-label="双视频同步进度条">
+              <span id="veTimeLabel" class="hint" style="margin:0;white-space:nowrap;">00:00 / 00:00</span>
+            </div>
+          </section>
+        </div>
+
+        <div class="studio-right-col">
+          <section class="card" aria-labelledby="active-job-heading">
+            <div class="card-header">
+              <div>
+                <h2 id="active-job-heading" class="card-title">当前任务：<span id="jobTitleText">-</span></h2>
+                <p id="jobMetaText" class="brand-sub">暂无执行中的增强任务</p>
+              </div>
+              <div class="banner-actions">
+                <span id="jobStatePill" class="pill">-</span>
+                <button type="button" id="btnRetryGpuNow" class="btn small primary" hidden>立即重抢</button>
+                <button type="button" id="btnReleaseRuntime" class="btn small" hidden>释放运行时</button>
+                <button type="button" id="btnCancelJob" class="btn small danger" hidden>停止任务</button>
+              </div>
+            </div>
+
+            <div class="progress-row">
+              <progress id="jobProgressBar" max="100" value="0" aria-label="任务总体完成进度"></progress>
+              <strong id="jobProgressPct">0%</strong>
+            </div>
+
+            <div id="jobStageStepper" class="stage-stepper" aria-label="当前执行阶段">
+              <span class="stage-step" data-stage="0">① 侦测切片</span>
+              <span class="stage-step" data-stage="1">② 抢卡装载</span>
+              <span class="stage-step" data-stage="2">③ 云端增强</span>
+              <span class="stage-step" data-stage="3">④ 合片封装</span>
+              <span class="stage-step" data-stage="4">⑤ 完成对比</span>
+            </div>
+
+            <div id="jobStatusText" class="status-human" role="status" aria-live="polite">等待提交视频增强任务...</div>
+
+            <div id="warmLeaseBanner" class="alert-box free" hidden role="status" aria-live="polite" style="margin-top:10px;">
+              <div class="banner-row">
+                <span id="warmLeaseText">🔥 Pro 热机宽限保活中...</span>
+                <div class="banner-actions">
+                  <button type="button" id="btnReuseWarmLease" class="btn small primary">继续用此热机增强下一条</button>
+                  <button type="button" id="btnReleaseWarmLease" class="btn small danger">立即释放热机止损</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="veAccountGrid" class="ve-account-grid" hidden></div>
+            <div id="veChunkGrid" class="ve-chunk-grid" hidden></div>
+
+            <div id="veOutputActions" class="form-actions" hidden style="margin-top:10px;">
+              <button type="button" id="veBtnOpenJobFolder" class="btn small">📁 打开任务输出目录</button>
+              <button type="button" id="veBtnResumeJob" class="btn small primary" hidden>🔄 从断点继续</button>
+            </div>
+
+            <details class="logs-box" open>
+              <summary>实时执行日志（支持自由选区复制 · 自动大白话解读）</summary>
+              <div class="logs-toolbar">
+                <div class="banner-actions">
+                  <button type="button" id="btnToggleLogMode" class="btn xs">当前：大白话（切原始）</button>
+                  <button type="button" id="btnToggleLogScroll" class="btn xs">暂停自动滚底</button>
+                  <span id="logScrollHint" class="hint" style="margin:0;"></span>
+                </div>
+                <button type="button" id="btnCopyLogs" class="btn xs primary">一键复制全部日志</button>
+              </div>
+              <div id="jobLogsPre" class="logs-pre scroller" role="log" aria-live="off"></div>
+            </details>
+          </section>
+
+          <section class="card" aria-labelledby="history-heading">
+            <div class="card-header">
+              <h2 id="history-heading" class="card-title">历史增强记录</h2>
+              <div class="banner-actions">
+                <button type="button" id="btnCleanupJobs" class="btn xs">清理失败/取消</button>
+                <button type="button" id="btnRefreshJobs" class="btn xs">刷新</button>
+              </div>
+            </div>
+            <div id="historyList" class="history-list scroller">
+              <div class="hint">暂无历史增强任务。</div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="loginDialog" aria-labelledby="loginDialogTitle" closedby="closerequest">
+    <h1 id="loginDialogTitle" class="dialog-title">绑定新的 Google / Colab 账号</h1>
+    <p class="hint" style="margin-top:4px;">
+      授权凭据仅保存在受管本地目录；本地工作区会自动共享同级 <code>colab-bridge</code> 已登录账号。
+    </p>
+    <div class="field">
+      <label for="loginHintInput" class="field-label">备注名（可选，如 free2 或 pro_work）</label>
+      <input type="text" id="loginHintInput" autocomplete="off" spellcheck="false" placeholder="free2" autofocus>
+    </div>
+    <div style="margin-top:10px;">
+      <button type="button" id="btnLoginStart" class="btn primary small">1. 生成授权链接</button>
+    </div>
+    <div id="loginUrlBox" class="alert-box" hidden style="margin-top:10px;word-break:break-all;">
+      <div>请点击打开授权页登录 Google：</div>
+      <a id="loginAuthUrl" href="#" target="_blank" rel="noopener noreferrer">打开 Google OAuth 页面</a>
+    </div>
+    <div class="field" style="margin-top:10px;">
+      <label for="loginCodeInput" class="field-label">2. 粘贴浏览器回调完整地址或授权码 (code)</label>
+      <input type="text" id="loginCodeInput" autocomplete="off" spellcheck="false" placeholder="http://localhost/... 或 4/0A...">
+    </div>
+    <div id="loginStatus" class="alert-box" hidden role="status" aria-live="polite"></div>
+    <div class="dialog-actions">
+      <button type="button" id="btnLoginClose" class="btn">关闭</button>
+      <button type="button" id="btnLoginFinish" class="btn primary">完成绑定</button>
+    </div>
+  </dialog>
+
+  <dialog id="conflictDialog" aria-labelledby="conflictDialogTitle" closedby="closerequest">
+    <h1 id="conflictDialogTitle" class="dialog-title">检测到当前已有正在处理中的任务</h1>
+    <p id="conflictDialogSummary" class="hint" style="margin-top:6px;"></p>
+    <div id="conflictDialogList" class="alert-box warn" style="margin-top:10px;display:flex;flex-direction:column;gap:4px;"></div>
+    <p class="hint" style="margin-top:10px;">
+      为防止互抢 Colab 算力、触发 HTTP 412 冲突，请二次确认操作：
+    </p>
+    <div class="dialog-actions" style="flex-wrap:wrap;">
+      <button type="button" id="btnConflictCancel" class="btn" autofocus>取消（保留正在处理的任务）</button>
+      <button type="button" id="btnConflictParallel" class="btn" hidden>不打断旧任务，仍并行启动</button>
+      <button type="button" id="btnConflictConfirm" class="btn danger">停止旧任务并启动新任务</button>
+    </div>
+  </dialog>
+
+  <script src="/static/core/studio_shell.js?v=1"></script>
+  <script src="/static/modules/video_enhance.js?v=1"></script>
+</body>
+</html>

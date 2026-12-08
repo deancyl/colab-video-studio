@@ -1,0 +1,17 @@
+{
+  "routing_policy": "cost_aware",
+  "default_timeout_sec": 120,
+  "max_concurrency": 4,
+  "cooldown_seconds": {
+    "quota": 1800,
+    "too_many_assignments": 300,
+    "rate_limit": 600
+  },
+  "token_refresh_margin_sec": 300,
+  "save_images_by_default": true,
+  "custom_oauth_config_path": "",
+  "pro_low_ccu_threshold": 15.0,
+  "pro_idle_ttl_sec": 900,
+  "watchdog_interval_sec": 60,
+  "heavy_gpu_block_on_low_ccu": true
+}

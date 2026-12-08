@@ -1,0 +1,14 @@
+# Colab Video Studio — 迭代日志 (ITERATION_LOG)
+
+## 2026-12-08 · v1.0.0 初版落地（同构 `colab-minimax-h3-gui` + 可合并模块分层）
+
+### 架构设计
+- `src/core/`：去业务化共享底座（`storage_utils`、`colab_mcp_client`、`bridge_worker_cli`、`bridge_adapter`、`runtime_pool`、`desktop_shell`），无硬编码业务前缀，支持直接抽离并与 `colab-minimax-h3-gui` / `colab-waifu2x-gui` 合并为统一工作台。
+- `src/modules/video_enhance/`：可插拔 `/api/video-enhance` 业务路由与 `VideoEnhanceJobManager`（SSOT 直接加载 `tools/colab-bridge/examples/{video_local_helper.py,colab_video_enhance.py}`）。
+- `src/static/`：`studio_shell.js` 公共壳 + `modules/video_enhance.js` (`#veRoot` / `.ve-*`) 模块隔离与双视频卷帘/并排对比播放器。
+
+### 端到端稳定性加固（v1.0.0 正式发布前）
+- **Free T4 算力自动释放**：新增 `_stop_all_free_sessions_for_job`，在 worker `finally` 及任务完成/停止/异常时自动释放 Free T4 运行时，杜绝下次任务撞 HTTP 412。
+- **Free 工作窃取同步加固**：引入 `threading.Condition` + `in_flight` 计数，修复最后分片异常退回时其他空闲账号提前退出无法接力的竞态；单账号 401 授权失效仅摘除该账号并由健康账号接力。
+- **云端轮询瞬态抖动容错**：`VE_STATUS_JSON` 状态轮询允许连续最多 3 次瞬态网络波动（`SSLEOFError` / `502` / `timeout`）后恢复，不因单次网络抖动中断长任务。
+- **前端与三态一致闭环**：修复跨模式「从断点继续」误传账号并补齐 `try/catch` 显性提示；去重 2.5s 轮询；持久化 `preferred_mode`；点击热机续拍自动对齐 Pro 模式、账号与 GPU；双视频对比播完 `ended` 自动复位播放按钮；重启恢复兼容 `items/*/manifest.json`。
