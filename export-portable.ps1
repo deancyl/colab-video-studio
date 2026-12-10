@@ -24,7 +24,7 @@ try {
     }
     New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
 
-    foreach ($file in @("README.md", "requirements.txt", "install.ps1", "create-shortcut.ps1", "run-gui.vbs", "run.ps1", "stop.ps1", ".gitignore")) {
+    foreach ($file in @("README.md", "CHANGELOG.md", "requirements.txt", "install.ps1", "create-shortcut.ps1", "run-gui.vbs", "run.ps1", "stop.ps1", ".gitignore")) {
         if (Test-Path (Join-Path $ScriptDir $file)) {
             Copy-Item (Join-Path $ScriptDir $file) -Destination (Join-Path $StageDir $file) -Force
         }
