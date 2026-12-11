@@ -153,6 +153,31 @@ class TestCoreBridgeAndPool(unittest.TestCase):
             self.assertEqual(loaded["state"], "paused")
             self.assertIn("已保存切片断点", loaded["status_text"])
 
+    def test_persistent_bridge_worker_pool_reuses_pid_and_closes_cleanly(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        adapter = ColabBridgeAdapter(base_dir=TOOL_ROOT, persistent_worker=True)
+        try:
+            health = adapter.health_check()
+            if not health.get("ok"):
+                self.skipTest("colab-bridge environment not configured")
+            p1 = adapter._call("__ping__", {}, timeout_sec=30.0)
+            p2 = adapter._call("__ping__", {}, timeout_sec=30.0)
+            self.assertIsInstance(p1, dict)
+            self.assertIsInstance(p2, dict)
+            self.assertGreater(int(p1.get("pid") or 0), 0)
+            self.assertEqual(p1["pid"], p2["pid"], "Persistent worker must reuse the same Python PID")
+
+            # Parallel calls must both succeed without deadlock
+            with ThreadPoolExecutor(max_workers=2) as pool_ex:
+                futs = [pool_ex.submit(adapter._call, "__ping__", {}, 30.0) for _ in range(4)]
+                pids = [int(f.result()["pid"]) for f in futs]
+            self.assertEqual(len(pids), 4)
+            self.assertTrue(all(pid > 0 for pid in pids))
+        finally:
+            adapter.close()
+        self.assertEqual(adapter._worker_pool.active_count(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

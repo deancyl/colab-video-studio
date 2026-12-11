@@ -313,6 +313,9 @@ def create_shell_app(
         if isinstance(stop_ev, threading.Event):
             stop_ev.set()
         job_mgr.shutdown()
+        if hasattr(adapter, "close"):
+            with contextlib.suppress(Exception):
+                adapter.close()
         if callable(on_cleanup_runtime):
             on_cleanup_runtime()
         threading.Thread(target=lambda: (time.sleep(0.35), os._exit(0)), daemon=True).start()
@@ -661,6 +664,9 @@ def run_desktop_main(
     finally:
         stop_event.set()
         app.state.job_mgr.shutdown()
+        if hasattr(app.state, "adapter") and hasattr(app.state.adapter, "close"):
+            with contextlib.suppress(Exception):
+                app.state.adapter.close()
         cleanup_runtime_files()
         log_line(f"{shell_cfg.app_title} 已优雅退出")
 

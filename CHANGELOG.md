@@ -2,6 +2,19 @@
 
 本项目的所有重要变更都将记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.1.0] - 2026-12-11
+
+### Added
+- **常驻 `bridge_worker_cli.py --serve` 轻量连接池（Free & Pro 通用提速）**：
+  - `src/core/bridge_worker_cli.py` 新增 `--serve` 常驻 NDJSON 模式，使用独立 `os.dup(1)` 协议句柄并将 `sys.stdout` 重定向至 `sys.stderr`，防止第三方库输出污染协议流，内置 `__ping__` / `__shutdown__`；
+  - `src/core/bridge_adapter.py` 新增线程安全的 `_PersistentBridgeWorkerPool`（默认 `max_workers=4`、空闲超时回收、超时强杀/崩溃自愈与 `atexit` 兜底清理），实测连续 `list_accounts(False)` 热复用延迟从 ~1250ms 降至 **4.4ms（~285× 提速）**；
+  - `src/core/desktop_shell.py` 在 `/api/system/shutdown` 与退出 `finally` 中对称调用 `adapter.close()`，确保常驻子进程随主服务零残留退场。
+
+### Fixed
+- **Pro `G4 / H100` 开启「高内存 (High-RAM)」防失败闭环**：
+  - 同步内置 `vendor/colab-bridge/src/router.py` 单机型白名单（`L4 / G4 / H100 / V5E1 / V6E1` 自动省略 `Shape.HIGH_RAM`）；
+  - `src/static/core/studio_shell.js` 新增 `syncHighMemOption()`，选中 `L4 / G4 / H100` 时自动置灰「高内存」复选框并提示“自带固定高内存，无需额外勾选”。
+
 ## [1.0.0] - 2026-12-08
 
 ### Added

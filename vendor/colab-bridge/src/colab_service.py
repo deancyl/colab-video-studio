@@ -726,6 +726,8 @@ class ColabService:
         fallback_gpus: Optional[List[str]] = None,
         max_rounds: int = 4,
         retry_schedule_sec: Optional[Sequence[float]] = None,
+        wait_timeout_sec: int = 0,
+        wait_interval_sec: float = 60.0,
     ) -> Dict[str, Any]:
         """Battle-tested multi-round GPU sniping modeled on 30d8b257; Pro accounts default to L4."""
         eff_gpu = gpu
@@ -748,6 +750,8 @@ class ColabService:
             fallback_gpus=fallback_gpus,
             snipe_rounds=max(1, int(max_rounds)),
             retry_schedule_sec=retry_schedule_sec,
+            wait_timeout_sec=wait_timeout_sec,
+            wait_interval_sec=wait_interval_sec,
         )
 
     # ------------------------------------------------------------------
@@ -779,8 +783,14 @@ class ColabService:
         retry_schedule_sec: Optional[Sequence[float]] = None,
         probe_eligibility: bool = True,
         adopt_existing: bool = True,
+        wait_timeout_sec: int = 0,
+        wait_interval_sec: float = 60.0,
     ) -> Dict[str, Any]:
         rounds_cap = max(1, int(snipe_rounds))
+        wait_budget = max(0.0, float(wait_timeout_sec or 0))
+        wait_step = max(0.005, float(wait_interval_sec or 60.0))
+        started_ts = time.monotonic()
+        deadline_ts = started_ts + wait_budget if wait_budget > 0 else 0.0
         default_sched = (
             (15.0, 25.0, 45.0, 75.0, 90.0)
             if (gpu or "").strip().upper() in {"L4", "G4", "A100", "H100"}
@@ -789,7 +799,11 @@ class ColabService:
         sched = tuple(float(x) for x in (retry_schedule_sec if retry_schedule_sec is not None else default_sched))
 
         last_outer_err: Optional[Exception] = None
-        for r_idx in range(1, rounds_cap + 1):
+        r_idx = 0
+        while True:
+            r_idx += 1
+            now_ts = time.monotonic()
+            has_more_rounds = (now_ts < deadline_ts) if wait_budget > 0 else (r_idx < rounds_cap)
             try:
                 res = self._create_runtime_once(
                     account=account,
@@ -801,14 +815,16 @@ class ColabService:
                     fallback_gpus=fallback_gpus,
                     probe_eligibility=probe_eligibility,
                     adopt_existing=adopt_existing,
-                    record_rate_limit_cooldown=(r_idx == rounds_cap),
+                    record_rate_limit_cooldown=(not has_more_rounds),
                 )
-                if rounds_cap > 1:
+                if rounds_cap > 1 or wait_budget > 0:
                     res["snipe_rounds_used"] = r_idx
+                if wait_budget > 0:
+                    res["waited_sec"] = round(time.monotonic() - started_ts, 2)
                 return res
             except ColabBridgeError as exc:
                 last_outer_err = exc
-                if r_idx >= rounds_cap or exc.code in {
+                if (not has_more_rounds) or exc.code in {
                     "ACCOUNT_NOT_FOUND",
                     "SESSION_EXISTS",
                     "INVALID_HARDWARE_REQUEST",
@@ -816,8 +832,15 @@ class ColabService:
                     "NEED_AUTH",
                 }:
                     raise
-                base_wait = sched[min(r_idx - 1, len(sched) - 1)] if sched else 4.0
-                time.sleep(max(0.005, base_wait * random.uniform(0.85, 1.15)))
+                if wait_budget > 0:
+                    remaining = deadline_ts - time.monotonic()
+                    if remaining <= 0:
+                        raise
+                    sleep_sec = min(remaining, max(0.005, wait_step * random.uniform(0.9, 1.1)))
+                else:
+                    base_wait = sched[min(r_idx - 1, len(sched) - 1)] if sched else 4.0
+                    sleep_sec = max(0.005, base_wait * random.uniform(0.85, 1.15))
+                time.sleep(sleep_sec)
         assert last_outer_err is not None
         raise last_outer_err
 

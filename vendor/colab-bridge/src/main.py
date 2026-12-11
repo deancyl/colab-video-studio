@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import json
 import os
 import sys
 from pathlib import Path
 from typing import List, Optional
+
+from packaging.version import Version
 
 try:
     from .auth_manager import load_oauth_client_config
@@ -43,6 +46,21 @@ def run_doctor(paths: BridgePaths) -> dict:
         except Exception as exc:
             checks.append({"name": f"import_{pkg}", "ok": False, "detail": str(exc)})
             ok = False
+
+    min_cli_ver = "0.8.1"
+    try:
+        cli_ver = importlib.metadata.version("google-colab-cli")
+        cli_ver_ok = Version(cli_ver) >= Version(min_cli_ver)
+        detail = (
+            cli_ver
+            if cli_ver_ok
+            else f"{cli_ver} (< {min_cli_ver}; upgrade to >= {min_cli_ver} to avoid SSH/port-forward HTTP 403)"
+        )
+        checks.append({"name": "google_colab_cli_version", "ok": cli_ver_ok, "detail": detail})
+        ok = ok and cli_ver_ok
+    except Exception as exc:
+        checks.append({"name": "google_colab_cli_version", "ok": False, "detail": str(exc)})
+        ok = False
 
     try:
         paths.ensure_dirs()

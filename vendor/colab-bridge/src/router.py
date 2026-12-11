@@ -52,6 +52,14 @@ TPU_MAP: Dict[str, Accelerator] = {
 
 HEAVY_PRO_BUCKETS: Set[str] = {"L4", "G4", "A100", "H100", "V5E1", "V6E1"}
 HIGH_COST_GPUS: Set[str] = {"G4", "A100", "H100"}
+# Single-shape accelerators: Colab ignores --high-mem on L4/TPUs and rejects it on G4/H100.
+SINGLE_SHAPE_ACCELERATORS: Set[Accelerator] = {
+    Accelerator.L4,
+    Accelerator.G4,
+    Accelerator.H100,
+    Accelerator.V5E1,
+    Accelerator.V6E1,
+}
 
 
 def normalize_hardware(
@@ -94,7 +102,9 @@ def normalize_hardware(
         acc = Accelerator.NONE
         variant = Variant.DEFAULT
 
-    shape = resolve_assign_shape(acc, high_mem=high_mem)
+    # L4/G4/H100/TPUs have a single machine shape; sending Shape.HIGH_RAM fails on G4/H100.
+    effective_high_mem = False if acc in SINGLE_SHAPE_ACCELERATORS else bool(high_mem)
+    shape = resolve_assign_shape(acc, high_mem=effective_high_mem)
     label = "CPU" if acc == Accelerator.NONE else acc.value
     return label, variant, acc, shape
 

@@ -1,5 +1,9 @@
 # Colab Video Studio — 迭代日志 (ITERATION_LOG)
 
+## 2026-12-11 · v1.1.0 常驻 Bridge Worker 池提速与 G4/H100 High-RAM 防失败
+- `src/core/bridge_worker_cli.py` + `src/core/bridge_adapter.py` + `src/core/desktop_shell.py`：引入 `--serve` 常驻 NDJSON worker 池（`max_workers=4`、独立协议 fd、崩溃自愈与退出对称清理），实测 `list_accounts(False)` 热复用耗时从 ~1250ms 降至 4.4ms（~285× 提速）。
+- `src/static/core/studio_shell.js` + `vendor/colab-bridge/src/router.py`：前后端闭环拦截 `L4/G4/H100` 误发 `Shape.HIGH_RAM`，防止 `google-colab-cli 0.8.0` 启动 G4/H100 报错。
+
 ## 2026-12-08 · v1.0.0 初版落地（同构 `colab-minimax-h3-gui` + 可合并模块分层）
 
 ### 架构设计

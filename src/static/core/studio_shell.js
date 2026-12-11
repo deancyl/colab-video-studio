@@ -244,6 +244,22 @@
     renderReadiness(state.health);
   }
 
+  function syncHighMemOption() {
+    const gpu = String($("gpuSelect")?.value || "L4").toUpperCase();
+    const cb = $("highMemCheck");
+    if (!cb) return;
+    const singleShape = ["L4", "G4", "H100"].includes(gpu);
+    const label = cb.closest("label");
+    if (singleShape) {
+      cb.checked = false;
+      cb.disabled = true;
+      if (label) label.title = `${gpu} 自带固定高内存，无需额外勾选（Colab 对 G4/H100 发送 High-RAM 会报错）`;
+    } else {
+      cb.disabled = false;
+      if (label) label.title = "为 T4 / A100 请求高内存机型 (High-RAM)";
+    }
+  }
+
   function applyModeUI(newMode) {
     state.mode = newMode === "pro" ? "pro" : "free";
     if ($("modeFree")) $("modeFree").checked = state.mode === "free";
@@ -466,7 +482,11 @@
         body: JSON.stringify({ preferred_mode: "pro" }),
       }).catch(() => {});
     });
-    $("gpuSelect")?.addEventListener("change", updateSimpleSummary);
+    $("gpuSelect")?.addEventListener("change", () => {
+      syncHighMemOption();
+      updateSimpleSummary();
+    });
+    syncHighMemOption();
     $("proAutoStopCheck")?.addEventListener("change", (e) => {
       api("/api/config", {
         method: "POST",
