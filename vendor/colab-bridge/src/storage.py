@@ -21,6 +21,7 @@ try:
         BridgeConfig,
         ColabBridgeError,
         CorruptedStateError,
+        PendingAssignRecord,
         PendingAuthRecord,
         SessionRecord,
         parse_iso_datetime,
@@ -32,6 +33,7 @@ except (ImportError, ValueError):
         BridgeConfig,
         ColabBridgeError,
         CorruptedStateError,
+        PendingAssignRecord,
         PendingAuthRecord,
         SessionRecord,
         parse_iso_datetime,
@@ -285,6 +287,7 @@ class StateRepository:
             "default_account": None,
             "accounts": {},
             "sessions": {},
+            "pending_assigns": {},
         }
 
     def _read_state_unlocked(self) -> Dict[str, Any]:
@@ -297,6 +300,8 @@ class StateRepository:
             raw["accounts"] = {}
         if not isinstance(raw.get("sessions"), dict):
             raw["sessions"] = {}
+        if not isinstance(raw.get("pending_assigns"), dict):
+            raw["pending_assigns"] = {}
         return raw
 
     def _write_state_unlocked(self, state: Dict[str, Any]) -> None:
@@ -459,6 +464,39 @@ class StateRepository:
             if to_del:
                 self._write_state_unlocked(state)
             return len(to_del)
+
+    # --- Pending Runtime Assigns (orphan-prevention ledger) ---
+
+    def list_pending_assigns(self, account: Optional[str] = None) -> List[PendingAssignRecord]:
+        with self._thread_lock, self._file_lock:
+            state = self._read_state_unlocked()
+            out: List[PendingAssignRecord] = []
+            for item in state["pending_assigns"].values():
+                if not isinstance(item, dict):
+                    continue
+                rec = PendingAssignRecord.from_dict(item)
+                if account is None or rec.account == account:
+                    out.append(rec)
+            return sorted(out, key=lambda r: (r.account, r.session_name))
+
+    def upsert_pending_assign(self, pending: PendingAssignRecord) -> PendingAssignRecord:
+        pending.account = validate_account_name(pending.account)
+        with self._thread_lock, self._file_lock:
+            state = self._read_state_unlocked()
+            key = self.session_key(pending.account, pending.session_name)
+            state["pending_assigns"][key] = pending.to_dict()
+            self._write_state_unlocked(state)
+            return pending
+
+    def remove_pending_assign(self, account: str, session_name: str) -> bool:
+        account = validate_account_name(account)
+        with self._thread_lock, self._file_lock:
+            state = self._read_state_unlocked()
+            key = self.session_key(account, session_name)
+            removed = state["pending_assigns"].pop(key, None) is not None
+            if removed:
+                self._write_state_unlocked(state)
+            return removed
 
     # --- Pending OAuth Flows ---
 

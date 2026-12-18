@@ -244,6 +244,34 @@ class SessionRecord:
 
 
 @dataclass
+class PendingAssignRecord:
+    account: str
+    session_name: str
+    notebook_hash: str
+    accelerator: str = "NONE"
+    variant: str = "DEFAULT"
+    machine_shape: str = "Standard"
+    created_at: str = field(default_factory=utc_now_iso)
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "PendingAssignRecord":
+        if not isinstance(data, dict):
+            raise ValueError("PendingAssignRecord requires a dict")
+        return cls(
+            account=str(data.get("account") or ""),
+            session_name=str(data.get("session_name") or ""),
+            notebook_hash=str(data.get("notebook_hash") or ""),
+            accelerator=str(data.get("accelerator") or "NONE"),
+            variant=str(data.get("variant") or "DEFAULT"),
+            machine_shape=str(data.get("machine_shape") or "Standard"),
+            created_at=str(data.get("created_at") or utc_now_iso()),
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class PendingAuthRecord:
     flow_id: str
     account_hint: Optional[str] = None

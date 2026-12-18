@@ -19,6 +19,8 @@ from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import AuthorizedSession, Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
+import requests
+from requests.adapters import HTTPAdapter
 
 try:
     from .models import (
@@ -105,6 +107,64 @@ def _extract_code_from_user_input(raw_code: str) -> str:
     if "%2F" in cleaned or "%2f" in cleaned:
         cleaned = unquote(cleaned)
     return cleaned.strip()
+
+
+class ResilientAuthorizedSession(AuthorizedSession):
+    """AuthorizedSession with fast-fail connect timeout and stale pool rebuild on sleep/proxy switch."""
+
+    def __init__(
+        self,
+        credentials: Credentials,
+        *,
+        connect_timeout: float = 15.0,
+        read_timeout: float = 90.0,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(credentials, **kwargs)
+        self._connect_timeout = max(1.0, float(connect_timeout))
+        self._read_timeout = max(5.0, float(read_timeout))
+
+    def _normalize_timeout(self, timeout: Any) -> Any:
+        if timeout is None:
+            return (self._connect_timeout, self._read_timeout)
+        if isinstance(timeout, (int, float)):
+            t = max(1.0, float(timeout))
+            return (min(self._connect_timeout, t), t)
+        return timeout
+
+    def _reset_pools(self) -> None:
+        """Drop pooled sockets that may be half-open after OS sleep or proxy changes."""
+        for prefix in ("https://", "http://"):
+            old = self.adapters.get(prefix)
+            if old is not None:
+                try:
+                    old.close()
+                except Exception:
+                    pass
+            self.mount(prefix, HTTPAdapter())
+
+    def request(self, method: str, url: str, *args: Any, **kwargs: Any) -> requests.Response:
+        kwargs["timeout"] = self._normalize_timeout(kwargs.get("timeout"))
+        method_upper = (method or "GET").upper()
+        try:
+            return super().request(method, url, *args, **kwargs)
+        except requests.exceptions.RequestException as exc:
+            self._reset_pools()
+            safe_to_retry = isinstance(
+                exc,
+                (
+                    requests.exceptions.ConnectTimeout,
+                    requests.exceptions.ProxyError,
+                    requests.exceptions.SSLError,
+                ),
+            ) or (
+                method_upper in {"GET", "HEAD", "OPTIONS"}
+                and isinstance(exc, requests.exceptions.ConnectionError)
+            )
+            if safe_to_retry:
+                logger.info("Transient transport error on %s %s (%s); rebuilt HTTP pool and retrying once.", method_upper, url, exc)
+                return super().request(method, url, *args, **kwargs)
+            raise
 
 
 class AuthManager:
@@ -399,9 +459,9 @@ class AuthManager:
         return creds
 
     def get_authorized_session(self, account: str) -> AuthorizedSession:
-        """Return an AuthorizedSession bound to the given account's isolated credentials."""
+        """Return a ResilientAuthorizedSession bound to the given account's isolated credentials."""
         creds = self.get_credentials(account)
-        return AuthorizedSession(creds)
+        return ResilientAuthorizedSession(creds)
 
     def remove_account(self, account: str) -> Dict[str, Any]:
         """Delete an account's isolated token and state metadata."""

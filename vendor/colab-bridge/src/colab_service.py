@@ -7,6 +7,7 @@ import concurrent.futures
 import contextlib
 import logging
 import os
+import queue
 import random
 import re
 import threading
@@ -18,6 +19,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import html2text
 import nbformat
+import requests
 from colab_cli.client import (
     Client,
     ColabRequestError,
@@ -40,6 +42,7 @@ try:
         BridgeConfig,
         ColabBridgeError,
         ExecutionResult,
+        PendingAssignRecord,
         SessionNotFoundError,
         SessionRecord,
         parse_iso_datetime,
@@ -72,6 +75,7 @@ except (ImportError, ValueError):
         BridgeConfig,
         ColabBridgeError,
         ExecutionResult,
+        PendingAssignRecord,
         SessionNotFoundError,
         SessionRecord,
         parse_iso_datetime,
@@ -261,6 +265,88 @@ class _SessionTarget:
         self.token = token
 
 
+_TRANSIENT_TRANSPORT_TOKENS = (
+    "proxyerror",
+    "unable to connect to proxy",
+    "remotedisconnected",
+    "connection aborted",
+    "connection reset by peer",
+    "connection broken",
+    "connecttimeout",
+    "newconnectionerror",
+    "max retries exceeded with url",
+)
+
+
+def _is_transient_transport_error(exc: Exception) -> bool:
+    """Identify transient proxy/socket connection failures safe to retry after pool reset.
+
+    Explicitly excludes Colab HTTP business errors (ColabRequestError / 412 / 503) and
+    bare ReadTimeout / TimeoutError (which may have already succeeded server-side).
+    """
+    if isinstance(exc, (ColabRequestError, TooManyAssignmentsError, ColabBridgeError, AccountAuthError)):
+        return False
+    if isinstance(
+        exc,
+        (
+            requests.exceptions.ProxyError,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.ConnectTimeout,
+            requests.exceptions.ChunkedEncodingError,
+            ConnectionResetError,
+            BrokenPipeError,
+        ),
+    ):
+        return True
+    msg = str(exc).lower()
+    return any(tok in msg for tok in _TRANSIENT_TRANSPORT_TOKENS)
+
+
+def _close_client_safely(client: Any) -> None:
+    """Close underlying HTTP connection pool on a Colab Client so stale proxy sockets are dropped."""
+    for attr in ("session", "_session"):
+        sess = getattr(client, attr, None)
+        close_fn = getattr(sess, "close", None)
+        if callable(close_fn):
+            with contextlib.suppress(Exception):
+                close_fn()
+
+
+class _JupyterKernelApi:
+    """Lightweight Jupyter REST helper for orphan busy-kernel detection and interrupt."""
+
+    def __init__(self, timeout_sec: float = 5.0) -> None:
+        self.timeout_sec = timeout_sec
+
+    @staticmethod
+    def _headers(token: str) -> Dict[str, str]:
+        return {
+            "X-Colab-Client-Agent": "colab-cli",
+            "X-Colab-Runtime-Proxy-Token": token,
+        }
+
+    def get_kernel_state(self, url: str, token: str, kernel_id: str) -> Optional[str]:
+        endpoint = f"{url.rstrip('/')}/api/kernels/{kernel_id}"
+        try:
+            with requests.Session() as sess:
+                resp = sess.get(endpoint, headers=self._headers(token), timeout=self.timeout_sec)
+            if resp.status_code == 404:
+                return "not_found"
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict):
+                    state = data.get("execution_state")
+                    return str(state) if state else None
+        except Exception as exc:
+            logger.debug("Kernel state check skipped for %s: %s", kernel_id, exc)
+        return None
+
+    def interrupt_kernel(self, url: str, token: str, kernel_id: str) -> None:
+        endpoint = f"{url.rstrip('/')}/api/kernels/{kernel_id}/interrupt"
+        with requests.Session() as sess:
+            sess.post(endpoint, headers=self._headers(token), timeout=self.timeout_sec)
+
+
 class ColabService:
     """High-level orchestrator for multi-account Google Colab execution & storage."""
 
@@ -276,6 +362,7 @@ class ColabService:
         client_factory: Optional[Callable[[str], Any]] = None,
         runtime_factory: Optional[Callable[..., Any]] = None,
         contents_factory: Optional[Callable[[SessionRecord], Any]] = None,
+        kernel_api_factory: Optional[Callable[[], Any]] = None,
     ) -> None:
         self.paths = paths
         self.repo = repo
@@ -286,6 +373,13 @@ class ColabService:
         self._client_factory = client_factory or self._default_client_factory
         self._runtime_factory = runtime_factory or self._default_runtime_factory
         self._contents_factory = contents_factory or self._default_contents_factory
+        # Only enable live HTTP kernel REST checks by default when using real ColabRuntime
+        self._kernel_api_factory = (
+            kernel_api_factory
+            if kernel_api_factory is not None
+            else (_JupyterKernelApi if runtime_factory is None else None)
+        )
+        self._sleep: Callable[[float], None] = time.sleep
 
         self._lock = threading.RLock()
         self._session_locks: Dict[Tuple[str, str], threading.RLock] = {}
@@ -328,12 +422,92 @@ class ColabService:
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout)
 
+    def reconcile_pending_assigns(
+        self,
+        *,
+        now: Optional[datetime] = None,
+        min_age_sec: float = 90.0,
+    ) -> List[Dict[str, Any]]:
+        """Reconcile stale pre-registered assigns against Colab so interrupted Pro assigns don't leak CCUs."""
+        cur_now = now or datetime.now(timezone.utc)
+        busy = self._busy_accounts_snapshot()
+        reconciled: List[Dict[str, Any]] = []
+
+        for pending in self.repo.list_pending_assigns():
+            if pending.account in busy:
+                continue
+            created_dt = parse_iso_datetime(pending.created_at)
+            if created_dt is not None and (cur_now - created_dt).total_seconds() < min_age_sec:
+                continue
+            try:
+                client = self._client_factory(pending.account)
+                list_fn = getattr(client, "list_assignments", None)
+                if not callable(list_fn):
+                    continue
+                assignments = list_fn() or []
+            except Exception as exc:
+                logger.debug("Pending assign reconcile skipped for '%s': %s", pending.account, exc)
+                continue
+
+            local_by_ep = {s.endpoint: s for s in self.repo.list_sessions(pending.account)}
+            target_acc = (pending.accelerator or "NONE").upper()
+            matched = None
+            for item in assignments:
+                if item.endpoint in local_by_ep:
+                    continue
+                if _accelerator_to_str(getattr(item, "accelerator", "")).upper() == target_acc:
+                    matched = item
+                    break
+
+            if matched is not None:
+                proxy = matched.runtime_proxy_info
+                exp_at = proxy.expires_at().isoformat() if hasattr(proxy, "expires_at") else None
+                sess_name = pending.session_name
+                if self.repo.get_session(pending.account, sess_name) is not None:
+                    sess_name = f"s-{uuid.uuid4().hex[:8]}"
+                record = SessionRecord(
+                    account=pending.account,
+                    session_name=sess_name,
+                    endpoint=matched.endpoint,
+                    notebook_hash=pending.notebook_hash or str(uuid.uuid4()),
+                    url=proxy.url,
+                    token=proxy.token,
+                    token_expires_at=exp_at,
+                    accelerator=_accelerator_to_str(getattr(matched, "accelerator", pending.accelerator)),
+                    variant=_variant_to_str(getattr(matched, "variant", pending.variant)),
+                    machine_shape=_shape_value_to_label(getattr(matched, "machine_shape", 0)),
+                    created_at=pending.created_at,
+                    last_used_at=pending.created_at,
+                )
+                self.repo.upsert_session(record)
+                reconciled.append(
+                    {
+                        "account": pending.account,
+                        "session_name": sess_name,
+                        "endpoint": matched.endpoint,
+                        "action": "adopted_orphan",
+                    }
+                )
+            else:
+                reconciled.append(
+                    {
+                        "account": pending.account,
+                        "session_name": pending.session_name,
+                        "action": "cleared_absent",
+                    }
+                )
+            self.repo.remove_pending_assign(pending.account, pending.session_name)
+
+        return reconciled
+
     def reap_idle_pro_sessions(self, *, now: Optional[datetime] = None) -> List[Dict[str, Any]]:
         """Unassign idle Pro sessions exceeding pro_idle_ttl_sec; never touches Free accounts."""
         ttl = int(self.config.pro_idle_ttl_sec)
         if ttl <= 0:
             return []
         cur_now = now or datetime.now(timezone.utc)
+        with contextlib.suppress(Exception):
+            self.reconcile_pending_assigns(now=cur_now)
         busy = self._busy_accounts_snapshot()
         reaped: List[Dict[str, Any]] = []
 
@@ -378,6 +552,38 @@ class ColabService:
     def _default_client_factory(self, account: str) -> Client:
         session = self.auth_manager.get_authorized_session(account)
         return Client(Prod(), session, logger=logger)
+
+    def _call_client_with_transport_retry(
+        self,
+        account: str,
+        fn: Callable[[Any], Any],
+        *,
+        max_retries: int = 2,
+        base_delay: float = 1.0,
+        op_name: str = "colab_api",
+    ) -> Any:
+        """Invoke a Colab client RPC with stale-pool teardown & backoff retry on proxy/socket drops."""
+        attempt = 0
+        while True:
+            client = self._client_factory(account)
+            try:
+                return fn(client)
+            except Exception as exc:
+                _close_client_safely(client)
+                if attempt >= max_retries or not _is_transient_transport_error(exc):
+                    raise
+                delay = min(15.0, base_delay * (2**attempt)) + random.uniform(0.0, 0.5)
+                logger.warning(
+                    "Transient transport error during %s on '%s' (attempt %d/%d): %s; rebuilding client in %.2fs",
+                    op_name,
+                    account,
+                    attempt + 1,
+                    max_retries + 1,
+                    exc,
+                    delay,
+                )
+                self._sleep(delay)
+                attempt += 1
 
     @staticmethod
     def _default_runtime_factory(
@@ -1026,13 +1232,28 @@ class ColabService:
                             return adopted
 
             notebook_hash = uuid.uuid4()
+            pending_rec = PendingAssignRecord(
+                account=cand.account,
+                session_name=chosen_session,
+                notebook_hash=str(notebook_hash),
+                accelerator="NONE" if hw_label == "CPU" else hw_label,
+                variant=_variant_to_str(variant),
+                machine_shape=_shape_value_to_label(shape if shape is not None else 0),
+                created_at=utc_now_iso(),
+            )
+            self.repo.upsert_pending_assign(pending_rec)
             try:
-                client = self._client_factory(cand.account)
-                resp = client.assign(
-                    notebook_hash,
-                    variant=variant,
-                    accelerator=accelerator,
-                    shape=shape,
+                resp = self._call_client_with_transport_retry(
+                    cand.account,
+                    lambda c: c.assign(
+                        notebook_hash,
+                        variant=variant,
+                        accelerator=accelerator,
+                        shape=shape,
+                    ),
+                    max_retries=2,
+                    base_delay=1.0,
+                    op_name="assign",
                 )
                 proxy = resp.runtime_proxy_info
                 exp_at = proxy.expires_at().isoformat() if hasattr(proxy, "expires_at") else None
@@ -1056,6 +1277,7 @@ class ColabService:
                     last_used_at=now_iso,
                 )
                 self.repo.upsert_session(record)
+                self.repo.remove_pending_assign(cand.account, chosen_session)
                 cand.last_used_at = now_iso
                 cand.assignments_count = max(0, cand.assignments_count + 1)
                 self.repo.upsert_account(cand, set_default_if_none=False)
@@ -1091,7 +1313,8 @@ class ColabService:
                     res_payload["warnings"] = warnings
                 return res_payload
             except Exception as exc:
-                if adopt_existing and self._is_adoptable_assign_error(exc):
+                is_ambiguous = self._is_adoptable_assign_error(exc)
+                if adopt_existing and is_ambiguous:
                     adopted = self.adopt_runtime(
                         cand.account,
                         session_name=chosen_session,
@@ -1100,8 +1323,11 @@ class ColabService:
                         high_mem=high_mem,
                     )
                     if adopted is not None:
+                        self.repo.remove_pending_assign(cand.account, chosen_session)
                         adopted["failover_history"] = failover_history
                         return adopted
+                if not is_ambiguous:
+                    self.repo.remove_pending_assign(cand.account, chosen_session)
 
                 last_error = exc
                 classified = classify_error_for_failover(exc, hardware_bucket=bucket)
@@ -1262,7 +1488,13 @@ class ColabService:
             item["sync_status"] = "cached_offline"
         return item
 
-    def _ensure_fresh_session(self, account: str, session_name: str) -> SessionRecord:
+    def _ensure_fresh_session(
+        self,
+        account: str,
+        session_name: str,
+        *,
+        force_refresh: bool = False,
+    ) -> SessionRecord:
         s = self.repo.get_session(account, session_name)
         if s is None:
             raise SessionNotFoundError(
@@ -1273,9 +1505,14 @@ class ColabService:
 
         margin = timedelta(seconds=self.config.token_refresh_margin_sec)
         exp_dt = parse_iso_datetime(s.token_expires_at)
-        if exp_dt is None or (exp_dt - datetime.now(timezone.utc)) <= margin:
-            client = self._client_factory(account)
-            assignments = client.list_assignments()
+        if force_refresh or exp_dt is None or (exp_dt - datetime.now(timezone.utc)) <= margin:
+            assignments = self._call_client_with_transport_retry(
+                account,
+                lambda c: c.list_assignments(),
+                max_retries=2,
+                base_delay=1.0,
+                op_name="list_assignments",
+            )
             by_endpoint = {a.endpoint: a for a in assignments}
             if s.endpoint not in by_endpoint:
                 self.repo.remove_session(account, session_name)
@@ -1548,6 +1785,208 @@ class ColabService:
             "error": error_obj,
         }
 
+    def _cleanup_orphan_busy_kernel(self, s: SessionRecord) -> None:
+        """Before reusing a hot kernel under exclusive session lock, interrupt any orphaned busy run."""
+        if not s.kernel_id or self._kernel_api_factory is None:
+            return
+        api = self._kernel_api_factory()
+        state = api.get_kernel_state(s.url, s.token, s.kernel_id)
+        if state == "not_found":
+            logger.info("Kernel '%s' on '%s/%s' no longer exists; resetting to start fresh.", s.kernel_id, s.account, s.session_name)
+            s.kernel_id = None
+            s.session_id = None
+            self.repo.upsert_session(s)
+            return
+        if state != "busy":
+            return
+        logger.warning(
+            "Detected orphaned busy kernel '%s' on '%s/%s'; sending interrupt before new execution.",
+            s.kernel_id,
+            s.account,
+            s.session_name,
+        )
+        try:
+            api.interrupt_kernel(s.url, s.token, s.kernel_id)
+        except Exception as exc:
+            logger.warning("Failed to interrupt orphaned kernel '%s': %s", s.kernel_id, exc)
+            return
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            self._sleep(0.5)
+            cur = api.get_kernel_state(s.url, s.token, s.kernel_id)
+            if cur in (None, "idle", "not_found", "dead"):
+                if cur in ("not_found", "dead"):
+                    s.kernel_id = None
+                    s.session_id = None
+                    self.repo.upsert_session(s)
+                return
+
+    def _execute_streaming_with_reconnect(
+        self,
+        s: SessionRecord,
+        full_code: str,
+        eff_timeout: Optional[float],
+        on_kernel_started: Callable[[str], None],
+        on_session_started: Callable[[str], None],
+    ) -> List[Dict[str, Any]]:
+        """Execute code with automatic token refresh & WebSocket reconnect on Connection was lost."""
+        from jupyter_kernel_client.client import output_hook as default_output_hook
+
+        def _make_runtime(rec: SessionRecord) -> Any:
+            return self._runtime_factory(
+                url=rec.url,
+                token=rec.token,
+                session_name=rec.session_name,
+                kernel_id=rec.kernel_id,
+                session_id=rec.session_id,
+                on_kernel_started=on_kernel_started,
+                on_session_started=on_session_started,
+            )
+
+        def _get_ws_client(rt: Any) -> Any:
+            kc = getattr(rt, "kernel_client", None)
+            mgr = getattr(kc, "_manager", None) if kc is not None else None
+            ws = getattr(mgr, "client", None) if mgr is not None else None
+            if ws is not None and hasattr(ws, "execute") and hasattr(ws, "get_iopub_msg") and hasattr(ws, "connection_ready"):
+                return ws
+            return None
+
+        # Handshake / connect phase (idempotent: code has not been sent yet)
+        runtime = None
+        ws_client = None
+        for connect_attempt in range(3):
+            runtime = _make_runtime(s)
+            try:
+                ws_client = _get_ws_client(runtime)
+                break
+            except Exception as exc:
+                with contextlib.suppress(Exception):
+                    runtime.stop(shutdown_kernel=False)
+                if connect_attempt >= 2 or not (
+                    _is_transient_transport_error(exc) or "connection was lost" in str(exc).lower()
+                ):
+                    raise
+                self._sleep(min(8.0, 2.0 ** (connect_attempt + 1)))
+                s = self._ensure_fresh_session(s.account, s.session_name, force_refresh=True)
+
+        assert runtime is not None
+        if ws_client is None:
+            # Non-streaming mock runtime (e.g., unit test FakeRuntime)
+            try:
+                return runtime.execute_code(full_code, allow_stdin=False, timeout=eff_timeout)
+            finally:
+                with contextlib.suppress(Exception):
+                    runtime.stop(shutdown_kernel=False)
+
+        timeout_limit = None if (eff_timeout is not None and eff_timeout <= 0) else eff_timeout
+        outputs: List[Dict[str, Any]] = []
+        reply_content: Dict[str, Any] = {"status": "ok"}
+        reconnects = 0
+        max_reconnects = 3
+        kernel_gone = frozenset({"dead", "restarting"})
+
+        try:
+            msg_id = ws_client.execute(full_code, allow_stdin=False)
+
+            def _reconnect() -> Any:
+                nonlocal runtime, ws_client, s, reconnects
+                if reconnects >= max_reconnects:
+                    raise RuntimeError("Connection was lost.")
+                reconnects += 1
+                delay = min(15.0, 2.0**reconnects)
+                logger.warning(
+                    "WebSocket lost on '%s/%s' during msg_id=%s; refreshing token & reconnecting (%d/%d) in %.1fs",
+                    s.account,
+                    s.session_name,
+                    msg_id,
+                    reconnects,
+                    max_reconnects,
+                    delay,
+                )
+                with contextlib.suppress(Exception):
+                    runtime.stop(shutdown_kernel=False)
+                self._sleep(delay)
+                s = self._ensure_fresh_session(s.account, s.session_name, force_refresh=True)
+                runtime = _make_runtime(s)
+                ws_client = _get_ws_client(runtime)
+                if ws_client is None:
+                    raise RuntimeError("Connection was lost.")
+                return ws_client
+
+            def _next_msg(is_shell: bool, waiting_for: str, post_reconnect_probe: bool = False) -> Optional[Dict[str, Any]]:
+                deadline = (time.monotonic() + timeout_limit) if timeout_limit is not None else None
+                probe_at = (time.monotonic() + 5.0) if post_reconnect_probe else None
+                while True:
+                    if not ws_client.connection_ready.is_set():
+                        _reconnect()
+                        probe_at = time.monotonic() + 5.0
+                        continue
+                    wait = 1.0
+                    now_m = time.monotonic()
+                    if deadline is not None:
+                        left = deadline - now_m
+                        if left <= 0:
+                            raise TimeoutError(
+                                f"Timeout waiting for {waiting_for}: no message from the kernel for {timeout_limit:g}s."
+                            )
+                        wait = min(wait, left)
+                    getter = ws_client.get_shell_msg if is_shell else ws_client.get_iopub_msg
+                    try:
+                        msg = getter(timeout=wait)
+                    except queue.Empty:
+                        if probe_at is not None and time.monotonic() >= probe_at:
+                            probe_at = time.monotonic() + 5.0
+                            if s.kernel_id and self._kernel_api_factory is not None:
+                                st = self._kernel_api_factory().get_kernel_state(s.url, s.token, s.kernel_id)
+                                if st == "idle":
+                                    return None
+                                if st in ("dead", "restarting", "not_found"):
+                                    raise RuntimeError(f"Kernel {st} before the code finished.")
+                        continue
+                    except Exception as exc:
+                        if "connection" in str(exc).lower() or not ws_client.connection_ready.is_set():
+                            _reconnect()
+                            probe_at = time.monotonic() + 5.0
+                            continue
+                        raise
+
+                    state = (msg.get("content") or {}).get("execution_state")
+                    if (msg.get("header") or {}).get("msg_type") == "status" and state in kernel_gone:
+                        raise RuntimeError(f"Kernel {state} before the code finished.")
+                    if (msg.get("parent_header") or {}).get("msg_id") == msg_id:
+                        return msg
+
+            while True:
+                msg = _next_msg(False, "output", post_reconnect_probe=(reconnects > 0))
+                if msg is None:
+                    # Kernel already returned to idle while disconnected
+                    break
+                default_output_hook(outputs, msg)
+                if (
+                    (msg.get("header") or {}).get("msg_type") == "status"
+                    and (msg.get("content") or {}).get("execution_state") == "idle"
+                ):
+                    reply = _next_msg(True, "reply", post_reconnect_probe=(reconnects > 0))
+                    if reply is not None:
+                        reply_content = reply.get("content") or {"status": "ok"}
+                    break
+        finally:
+            with contextlib.suppress(Exception):
+                runtime.stop(shutdown_kernel=False)
+
+        if reply_content.get("status") == "error":
+            has_error_output = any(o.get("output_type") == "error" for o in outputs)
+            if not has_error_output:
+                outputs.append(
+                    {
+                        "output_type": "error",
+                        "ename": reply_content.get("ename", "Error"),
+                        "evalue": reply_content.get("evalue", "Unknown error"),
+                        "traceback": reply_content.get("traceback", []),
+                    }
+                )
+        return outputs
+
     def _execute_on_session(
         self,
         session: SessionRecord,
@@ -1565,6 +2004,7 @@ class ColabService:
         lock = self._get_session_lock(session.account, session.session_name)
         with lock, self._mark_account_busy(session.account):
             s = self._ensure_fresh_session(session.account, session.session_name)
+            self._cleanup_orphan_busy_kernel(s)
 
             def on_kernel_started(kid: str) -> None:
                 s.kernel_id = kid
@@ -1574,29 +2014,19 @@ class ColabService:
                 s.session_id = sid
                 self.repo.upsert_session(s)
 
-            runtime = self._runtime_factory(
-                url=s.url,
-                token=s.token,
-                session_name=s.session_name,
-                kernel_id=s.kernel_id,
-                session_id=s.session_id,
-                on_kernel_started=on_kernel_started,
-                on_session_started=on_session_started,
-            )
             try:
-                raw_outputs = runtime.execute_code(
+                raw_outputs = self._execute_streaming_with_reconnect(
+                    s,
                     full_code,
-                    allow_stdin=False,
-                    timeout=eff_timeout,
+                    eff_timeout,
+                    on_kernel_started=on_kernel_started,
+                    on_session_started=on_session_started,
                 )
             except Exception as exc:
                 low_msg = str(exc).lower()
                 if any(tok in low_msg for tok in ("404", "no longer active", "sessionnotfound", "not found")):
                     self.repo.remove_session(s.account, s.session_name)
                 raise
-            finally:
-                with contextlib.suppress(Exception):
-                    runtime.stop(shutdown_kernel=False)
 
             now_iso = utc_now_iso()
             s.last_used_at = now_iso

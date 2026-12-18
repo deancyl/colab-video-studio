@@ -13,7 +13,7 @@ SRC_DIR = TOOL_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from core.bridge_adapter import ColabBridgeAdapter  # noqa: E402
+from core.bridge_adapter import BridgeAdapterError, ColabBridgeAdapter  # noqa: E402
 from core.runtime_pool import (  # noqa: E402
     AccountConflictError,
     RuntimePoolMixin,
@@ -177,6 +177,106 @@ class TestCoreBridgeAndPool(unittest.TestCase):
         finally:
             adapter.close()
         self.assertEqual(adapter._worker_pool.active_count(), 0)
+
+    def test_pro_acquire_records_pending_session_before_create_for_crash_cleanup(self) -> None:
+        stopped_calls = []
+
+        class _TimeoutProbeAdapter:
+            def list_accounts(self, refresh_usage: bool = False):
+                return {"accounts": [{"account": "pro_a", "tier": "pro"}]}
+
+            def create_runtime(self, **kwargs):
+                return {"ok": True, "gpu": "A100", "session_name": kwargs["session_name"]}
+
+            def exec_code(self, **kwargs):
+                raise BridgeAdapterError("HTTPSConnectionPool: Read timed out", code="RPC_TIMEOUT")
+
+            def stop_runtime(self, **kwargs):
+                stopped_calls.append(kwargs)
+                return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as td:
+            pool = _DummyPool(_TimeoutProbeAdapter(), Path(td))
+            jid = "ve_20261218_pending01"
+            (Path(td) / jid).mkdir(parents=True, exist_ok=True)
+            pool._jobs[jid] = {
+                "job_id": jid,
+                "mode": "pro",
+                "gpu": "A100",
+                "high_mem": False,
+                "accounts": ["pro_a"],
+                "state": "running",
+                "logs": [],
+            }
+            pool.pro_assign_retry_delays_sec = ()
+            with self.assertRaises(RuntimeError):
+                pool.acquire_pro_session(jid, threading.Event())
+
+            saved = pool.get_job(jid)
+            self.assertIsNotNone(saved)
+            touched = saved.get("touched_pro_sessions") or []
+            self.assertEqual(len(touched), 1, "Pending Pro session must be persisted before create_runtime")
+            self.assertEqual(touched[0]["account"], "pro_a")
+            self.assertTrue(touched[0].get("pending"))
+
+            stopped = pool._stop_all_pro_sessions_for_job(jid)
+            self.assertEqual(len(stopped), 1)
+            self.assertEqual(len(stopped_calls), 1)
+            self.assertEqual(stopped_calls[0]["account"], "pro_a")
+            self.assertEqual(stopped_calls[0]["session_name"], touched[0]["session_name"])
+            self.assertFalse(stopped_calls[0]["stop_all_for_account"])
+
+    def test_persistent_worker_evicted_on_transport_error_and_reused_on_business_error(self) -> None:
+        adapter = ColabBridgeAdapter(base_dir=TOOL_ROOT, persistent_worker=True)
+        try:
+            adapter.resolve_runtime_paths = lambda: {
+                "ok": True,
+                "python": "python",
+                "src_dir": str(TOOL_ROOT),
+                "home_dir": str(TOOL_ROOT),
+            }
+            released = []
+            call_count = {"n": 0}
+
+            class _FakeWorker:
+                def __init__(self, wid: int) -> None:
+                    self.wid = wid
+
+                def call(self, action, params, timeout_sec):
+                    call_count["n"] += 1
+                    if action == "list_accounts" and call_count["n"] == 1:
+                        return {"ok": False, "error": "SSLEOFError: unexpected_eof_while_reading", "code": "RPC_FAILED"}
+                    if action == "list_accounts":
+                        return {"ok": True, "data": {"accounts": []}}
+                    return {"ok": False, "error": "HTTP 412 TooManyAssignments", "code": "TOO_MANY_ASSIGNMENTS"}
+
+            next_id = {"v": 0}
+
+            class _FakePool:
+                def borrow(self, *_args, **_kwargs):
+                    next_id["v"] += 1
+                    return _FakeWorker(next_id["v"])
+
+                def release(self, worker, *, healthy: bool):
+                    released.append((worker.wid, healthy))
+
+                def close(self):
+                    pass
+
+            adapter._worker_pool = _FakePool()
+
+            # 1) Transport error on idempotent read: first worker evicted (healthy=False), retried on fresh worker
+            res = adapter._call("list_accounts", {}, timeout_sec=10.0)
+            self.assertEqual(res, {"accounts": []})
+            self.assertEqual(released, [(1, False), (2, True)])
+
+            # 2) Business error (412): worker remains healthy (healthy=True) and error is raised
+            released.clear()
+            with self.assertRaises(BridgeAdapterError):
+                adapter._call("create_runtime", {"account": "a"}, timeout_sec=10.0)
+            self.assertEqual(released, [(3, True)])
+        finally:
+            adapter.close()
 
 
 if __name__ == "__main__":

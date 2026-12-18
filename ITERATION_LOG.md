@@ -1,5 +1,10 @@
 # Colab Video Studio — 迭代日志 (ITERATION_LOG)
 
+## 2026-12-18 · v1.1.1 Pro 预登记防暗烧与常驻 Worker 传输异常自愈
+- `src/core/runtime_pool.py`：新增 `_record_pending_pro_session` / `_clear_pending_pro_session`，在 `create_runtime()` 前预落盘 `pending` Pro 会话，堵住分配/探活窗口内超时或崩溃导致的 Pro 暗烧 CCU 漏洞。
+- `src/core/bridge_adapter.py`：新增 `_is_transport_pool_error()`，遇到休眠/代理切换导致的 SSL/Socket 连接池损坏时立即淘汰重建常驻 worker（幂等读自动重试一次），业务报错保持复用。
+- `tests/test_core_bridge_and_pool.py`：新增 2 项回归单测，全量 16/16 通过。
+
 ## 2026-12-11 · v1.1.0 常驻 Bridge Worker 池提速与 G4/H100 High-RAM 防失败
 - `src/core/bridge_worker_cli.py` + `src/core/bridge_adapter.py` + `src/core/desktop_shell.py`：引入 `--serve` 常驻 NDJSON worker 池（`max_workers=4`、独立协议 fd、崩溃自愈与退出对称清理），实测 `list_accounts(False)` 热复用耗时从 ~1250ms 降至 4.4ms（~285× 提速）。
 - `src/static/core/studio_shell.js` + `vendor/colab-bridge/src/router.py`：前后端闭环拦截 `L4/G4/H100` 误发 `Shape.HIGH_RAM`，防止 `google-colab-cli 0.8.0` 启动 G4/H100 报错。

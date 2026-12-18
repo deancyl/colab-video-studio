@@ -676,6 +676,40 @@ class RuntimePoolMixin:
         )
         return accounts
 
+    def _record_pending_pro_session(self, job_id: str, account: str, session_name: str) -> None:
+        acct = str(account or "").strip()
+        sess = str(session_name or "").strip()
+        if not acct or not sess:
+            return
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return
+            touched = job.setdefault("touched_pro_sessions", [])
+            if not any(isinstance(p, dict) and p.get("account") == acct and p.get("session_name") == sess for p in touched):
+                touched.append({"account": acct, "session_name": sess, "pending": True})
+                self._save_job_locked(job)
+
+    def _clear_pending_pro_session(self, job_id: str, account: str, session_name: str) -> None:
+        acct = str(account or "").strip()
+        sess = str(session_name or "").strip()
+        if not acct or not sess:
+            return
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return
+            touched = job.get("touched_pro_sessions")
+            if not isinstance(touched, list):
+                return
+            new_touched = [
+                p for p in touched
+                if not (isinstance(p, dict) and p.get("account") == acct and p.get("session_name") == sess and p.get("pending"))
+            ]
+            if len(new_touched) != len(touched):
+                job["touched_pro_sessions"] = new_touched
+                self._save_job_locked(job)
+
     def _record_touched_session(self, job_id: str, account: str, session_name: str, mode: str, gpu: str = "") -> None:
         with self._lock:
             job = self._jobs.get(job_id)
@@ -685,7 +719,13 @@ class RuntimePoolMixin:
             key_list = "touched_pro_sessions" if mode == "pro" else "touched_free_sessions"
             touched = job.setdefault(key_list, [])
             pair = {"account": account, "session_name": session_name}
-            if pair not in touched:
+            replaced = False
+            for idx, existing in enumerate(touched):
+                if isinstance(existing, dict) and existing.get("account") == account and existing.get("session_name") == session_name:
+                    touched[idx] = pair
+                    replaced = True
+                    break
+            if not replaced:
                 touched.append(pair)
             self._save_job_locked(job)
 
@@ -906,6 +946,8 @@ class RuntimePoolMixin:
                 fb_note = f"（备选 {'/'.join(fb_list)}）" if fb_list else ""
                 self._log(job_id, f"[{acct}] 正在连接 Pro {gpu}{fb_note} 运行时（{sess}）{tag}...")
 
+                created_ok = False
+                self._record_pending_pro_session(job_id, acct, sess)
                 try:
                     create_res = self.adapter.create_runtime(
                         account=acct,
@@ -914,6 +956,7 @@ class RuntimePoolMixin:
                         high_mem=high_mem,
                         fallback_gpus=fb_list or None,
                     )
+                    created_ok = True
                     hw_fb = create_res.get("hardware_fallback") if isinstance(create_res, dict) else None
                     eff_gpu = str(
                         (hw_fb.get("to") if isinstance(hw_fb, dict) else None)
@@ -942,6 +985,9 @@ class RuntimePoolMixin:
                     low_e = str(exc).lower()
                     code_e = str(getattr(exc, "code", "") or "").lower()
                     is_hard = any(t in low_e or t in code_e for t in ("401", "need_auth", "invalid_hardware", "412", "too_many"))
+                    is_definite_reject = is_hard or any(t in low_e or t in code_e for t in ("quota", "ineligible", "usage limit"))
+                    if (not created_ok) and is_definite_reject:
+                        self._clear_pending_pro_session(job_id, acct, sess)
                     is_ambig = (not is_hard) and any(t in low_e or t in code_e for t in ("timed out", "timeout", "503", "502", "504", "connection"))
 
                     if is_ambig:

@@ -263,6 +263,35 @@ def _is_transient_windows_access_error(text: str, code: str = "") -> bool:
     )
 
 
+def _is_transport_pool_error(text: str, code: str = "") -> bool:
+    """Detect broken keep-alive / SSL / proxy transport errors that warrant evicting a persistent worker."""
+    low = f"{code} {text}".lower()
+    return any(
+        tok in low
+        for tok in (
+            "ssleoferror",
+            "sslerror",
+            "unexpected_eof_while_reading",
+            "connectionreseterror",
+            "connection reset",
+            "remotedisconnected",
+            "connection aborted",
+            "broken pipe",
+            "chunkedencodingerror",
+            "protocolerror",
+            "incompleteread",
+            "proxyerror",
+            "proxy error",
+            "cannot connect to proxy",
+            "read timed out",
+            "connecttimeout",
+            "readtimeout",
+            "max retries exceeded",
+            "httpsconnectionpool",
+        )
+    )
+
+
 def _is_idempotent_rpc_retry_safe(action: str, params: Optional[Dict[str, Any]]) -> bool:
     if action in _IDEMPOTENT_READ_ACTIONS:
         return True
@@ -648,6 +677,7 @@ class ColabBridgeAdapter:
                     time.sleep(delay)
                 worker: Optional[_PersistentBridgeWorker] = None
                 healthy = False
+                is_transport_err = False
                 try:
                     worker = self._worker_pool.borrow(
                         str(resolved["python"]),
@@ -657,7 +687,12 @@ class ColabBridgeAdapter:
                         timeout_sec,
                     )
                     parsed = worker.call(action, params or {}, timeout_sec)
-                    healthy = True
+                    if not parsed.get("ok"):
+                        is_transport_err = _is_transport_pool_error(
+                            str(parsed.get("error") or ""),
+                            str(parsed.get("code") or ""),
+                        )
+                    healthy = not is_transport_err
                 except BridgeAdapterError as exc:
                     last_p_err = exc
                     if (
@@ -679,7 +714,7 @@ class ColabBridgeAdapter:
                 if (
                     attempt_idx < len(delays_p) - 1
                     and _is_idempotent_rpc_retry_safe(action, params)
-                    and _is_transient_windows_access_error(err_msg, err_code)
+                    and (_is_transient_windows_access_error(err_msg, err_code) or is_transport_err)
                 ):
                     continue
                 raise last_p_err

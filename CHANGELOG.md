@@ -2,6 +2,15 @@
 
 本项目的所有重要变更都将记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.1.1] - 2026-12-18
+
+### Fixed
+- **Pro 创建前预登记 `pending` 防暗烧闭环**：
+  - `src/core/runtime_pool.py` 在发起 `create_runtime()` 之前即原子预写入 `touched_pro_sessions`（`pending: True`），分配并探活成功后转正并清除 `pending`；
+  - 若在分配或 GPU 探活窗口遇到超时、断连、取消或软件崩溃，预登记记录仍保留在磁盘并由释放流程自动停机止损；明确被拒（`401/412/invalid_hardware/quota/ineligible`）时自动清理预登记。
+- **常驻 Bridge Worker 池遇传输层异常自动淘汰重建**：
+  - `src/core/bridge_adapter.py` 新增 `_is_transport_pool_error()` 识别休眠/代理切换引起的 `SSLEOFError`、`ConnectionResetError`、`RemoteDisconnected`、`ProxyError`、`ReadTimeout` 等底层连接池损坏，立即将对应常驻 worker 标为不健康并销毁重建（幂等读操作自动无感重试一次），业务错误（如 `412`）保持正常复用。
+
 ## [1.1.0] - 2026-12-11
 
 ### Added
