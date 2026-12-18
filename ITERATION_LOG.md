@@ -1,5 +1,9 @@
 # Colab Video Studio — 迭代日志 (ITERATION_LOG)
 
+## 2026-12-18 · v1.2.1 `/ponytail-audit` 全量 16 项缺陷与体验闭环修复
+- TDD 红灯先行补齐 4 项关键回归测试，修复托盘释卡后 `_shutting_down` 永久锁死、Free T4 探针 `suppress` 吞异常、官方 MCP 下载异常缺 `contextlib`、`min_ccu_guard=0` 被覆写、托盘退出未关常驻 worker、断点横幅「暂不处理」2.5s 复活、`/api/health` 高频扫盘、按钮静默失败、`pro_wait_queue` 未持久化、`logs/stdio.log` 失效、`data/staging/` 清理及 `install.ps1`/`run.ps1` CLI 升级至 `>=0.8.1`。
+- 全量单元测试 **21/21 OK**，`compileall` 与 `node --check` 全部通过，并同步刷新 `templates/colab-studio-core/`（6/6 `MATCH`）。
+
 ## 2026-12-18 · v1.2.0 全家族统一底座母版升级（跨 6 会话优胜劣汰整合）
 - 吸收 `colab-image-gui`、`colab-qwen4-gui`、`colab-a2t-gui`、`colab-minimax-h3-gui` 实证优点：托盘一键释放 GPU、`ensure_valid_stdio()`、`SO_EXCLUSIVEADDRUSE`、有界日志、`excepthook`、零子进程 CLI `>=0.8.1` 检测、GUI 解绑账号 + 顶栏一键释放全部运行时、Pro `pro_session_epochs` + 0-CCU 低频排卡、`401` 二次复检、`403` 180s 冷却、4 张傻瓜场景预设卡与脏表单守卫。
 - 修复 Free 多账号并行完片时 `update_chunk_status()` 未加锁导致的 `manifest.json` 竞态丢失。

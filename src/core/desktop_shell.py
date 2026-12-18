@@ -157,6 +157,8 @@ def create_shell_app(
     api.state.job_mgr = job_mgr
     api.state.config = cfg
     cfg_lock = threading.Lock()
+    health_cache_lock = threading.Lock()
+    health_cache: Dict[str, Any] = {"ts": 0.0, "ffmpeg": None, "cli_info": None}
 
     if static_dir.is_dir():
         api.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
@@ -193,7 +195,19 @@ def create_shell_app(
     def api_health():
         disk_id = compute_disk_build_id(src_dir)
         stale = bool(disk_id != startup_build_id)
-        cli_info = detect_colab_cli_info(adapter)
+        now_m = time.monotonic()
+        with health_cache_lock:
+            cached_ff = health_cache.get("ffmpeg")
+            cached_cli = health_cache.get("cli_info")
+            if cached_ff is not None and cached_cli is not None and (now_m - float(health_cache.get("ts") or 0.0)) < 30.0:
+                ff_info = cached_ff
+                cli_info = cached_cli
+            else:
+                ff_info = find_ffmpeg_binaries()
+                cli_info = detect_colab_cli_info(adapter)
+                health_cache["ts"] = now_m
+                health_cache["ffmpeg"] = ff_info
+                health_cache["cli_info"] = cli_info
         return {
             "ok": True,
             "app": shell_cfg.app_id,
@@ -205,7 +219,7 @@ def create_shell_app(
             "build_stale": stale,
             "needs_restart": stale,
             **cli_info,
-            "ffmpeg": find_ffmpeg_binaries(),
+            "ffmpeg": ff_info,
             "bridge": adapter.health_check(),
             "mcp": adapter.get_mcp_status_summary() if hasattr(adapter, "get_mcp_status_summary") else {},
             "jobs_count": len(job_mgr.list_jobs(limit=100)),
@@ -343,6 +357,12 @@ def create_shell_app(
     def api_stop_all_runtimes():
         stopped: List[str] = []
         errors: List[str] = []
+        cancelled_jobs: List[str] = []
+        if hasattr(job_mgr, "cancel_all_and_release"):
+            with contextlib.suppress(Exception):
+                rel = job_mgr.cancel_all_and_release()
+                if isinstance(rel, dict):
+                    cancelled_jobs = list(rel.get("cancelled_jobs") or [])
         try:
             acc_data = adapter.list_accounts(refresh_usage=False)
             accounts = [
@@ -364,7 +384,7 @@ def create_shell_app(
         if accounts:
             with ThreadPoolExecutor(max_workers=min(4, len(accounts))) as pool:
                 list(pool.map(_stop_one, accounts))
-        return {"ok": True, "stopped_accounts": sorted(stopped), "errors": errors}
+        return {"ok": True, "cancelled_jobs": cancelled_jobs, "stopped_accounts": sorted(stopped), "errors": errors}
 
     @api.post("/api/system/open-url")
     def api_open_url(payload: Dict[str, Any]):
@@ -623,6 +643,7 @@ def run_tray_main_loop(
     cleanup_fn: Callable[[], None],
     log_fn: Callable[[str], None],
     on_release_gpu: Optional[Callable[[], None]] = None,
+    adapter: Any = None,
 ) -> None:
     try:
         import pystray
@@ -656,6 +677,9 @@ def run_tray_main_loop(
             stop_event.set()
             with contextlib.suppress(Exception):
                 job_mgr.shutdown()
+            if adapter is not None and hasattr(adapter, "close"):
+                with contextlib.suppress(Exception):
+                    adapter.close()
             with contextlib.suppress(Exception):
                 cleanup_fn()
             with contextlib.suppress(Exception):
@@ -782,6 +806,7 @@ def run_desktop_main(
                 cleanup_fn=cleanup_runtime_files,
                 log_fn=log_line,
                 on_release_gpu=tray_release_cb,
+                adapter=getattr(app.state, "adapter", None),
             )
     except KeyboardInterrupt:
         pass

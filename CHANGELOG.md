@@ -2,6 +2,40 @@
 
 本项目的所有重要变更都将记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.2.1] - 2026-12-18
+
+> 本版本基于全仓代码深度质量审计，重点修掉了 6 个会直接卡死或暗坑体验的真实 Bug，顺手补齐了 8 项流畅度/容错优化，让“抢卡 → 增强 → 紧急释卡 → 退出”整条链路真正丝滑闭环。
+
+### Fixed（核心故障修复）
+- **点托盘「释放云端 GPU」后不再把软件锁死，随时可以继续开新任务**：
+  - *白话*：以前在右下角托盘点“释放云端 GPU”想紧急停卡，软件虽然没关，但点开始新任务会秒失败，只能重启软件；现在停卡后可以无缝继续干活。
+  - *技术细节*：`src/core/runtime_pool.py` 拆分出 `cancel_all_and_release()`（取消所有活跃任务、终止热机看门狗并释放 Pro/Free 会话，**不设置** `self._shutting_down = True`），`shutdown()` 仅在真正退出时设标；`src/main.py` 的 `_release_all_gpu_from_tray()` 改为调用 `cancel_all_and_release()`。
+- **顶部「🛑 释放全部运行时」现在会先停本地任务再停云端机器，防止后台又把卡拉起来**：
+  - *白话*：以前点顶栏紧急止费，正在跑的免费抢片任务发现机器断了会立刻自动重抢新卡；现在先刹停本地任务与 Pro 热机倒计时，再全账号停机。
+  - *技术细节*：`src/core/desktop_shell.py` 的 `POST /api/runtimes/stop-all` 在并发调用 `adapter.stop_runtime(..., stop_all_for_account=True)` 前，先执行 `job_mgr.cancel_all_and_release()`。
+- **Free 免费 T4 抢卡前探针真正生效，不再硬撞冷却/412 墙**：
+  - *白话*：免费号在配额冷却或网页端已开着实例时，现在会真正提前绕开并把分片交给其他健康账号接力，不再反复撞报错。
+  - *技术细节*：`src/core/runtime_pool.py` 的 `acquire_account_free_t4()` 修复了 `QUOTA_COOLDOWN` / `TOO_MANY_ASSIGNMENTS` 异常被写进 `with contextlib.suppress(Exception):` 导致 100% 被吞的缺陷，现在仅对 `probe_fn(...)` 网络调用做容错吞异常。
+- **Pro「CCU 止损底线」填 `0` 现在真正生效**：
+  - *白话*：当 Pro 账号余额低于 15 CCU、用户特意把止损底线改成 `0` 想继续跑时，不再被后台悄悄改回 `15`。
+  - *技术细节*：`src/modules/video_enhance/router.py` 的 `api_create_job()` 修复 `payload.get("min_ccu_guard") or 15.0` 对 `0` 的假值误判，改为显式 `is not None` 与非空校验。
+- **官方 Colab MCP 通道下载视频出错时不再二次崩溃**：
+  - *白话*：启用官方 MCP 模式遇到网络抖动时，现在会干净清理残余 `.part` 文件并报告真实原因，不再报莫名其妙的 `NameError`。
+  - *技术细节*：`src/core/colab_mcp_client.py` 顶部补齐 `import contextlib`，修复 `download_file()` 异常处理分支调用 `contextlib.suppress(OSError)` 崩溃的问题。
+- **从托盘「退出程序」彻底清理常驻后台进程**：
+  - *白话*：托盘退出后不会在后台留下孤儿 Python 进程占内存或锁文件。
+  - *技术细节*：`src/core/desktop_shell.py` 的 `run_tray_main_loop()` 接收 `adapter` 引用，在 `on_exit` 执行 `os._exit(0)` 前显式调用 `adapter.close()` 回收 `--serve` 常驻 bridge worker 池。
+- **重跑 `install.ps1` 现在能真正升级旧版 `google-colab-cli`**：
+  - *白话*：看到顶部“google-colab-cli < 0.8.1”黄条提醒后，按提示重跑 `install.ps1` 会真正升到 `0.8.1+`，不再原地踏步。
+  - *技术细节*：`install.ps1` 与 `run.ps1` 便携模式升级为 `pip install --upgrade "google-colab-cli>=0.8.1"`；工作区共享模式新增只读版本探测，发现同级 `colab-bridge` 版本过低时打印明确升级命令（严守跨工具隔离不越权修改）。
+
+### Improved（体验流畅度与健壮性）
+- **断点续跑提示条点「暂不处理」后不再 2.5 秒就弹回来**：`studio_shell.js` 新增 `state.dismissedResumeJobId` 按任务 ID 记忆忽略状态，仅当出现新的不同暂停任务时再提示。
+- **消除高频健康检查导致的潜在扫盘卡顿**：`desktop_shell.py` 为 `/api/health` 的 `find_ffmpeg_binaries()` 与 `detect_colab_cli_info()` 增加 30 秒进程内 TTL 缓存（避免未装 FFmpeg 时每 2.5 秒递归扫描 `C:\Program Files`）；前端轮询由 `setInterval` 改为防叠加的串行 `setTimeout`（`/api/health` 15 秒一次，任务活跃 2.5 秒 / 空闲 5 秒）。
+- **按钮报错不再静默黑盒**：为「1. 生成授权链接」、停止任务、立即重抢、释放运行时与清理历史记录全部补齐 `try/catch` 显性错误提示。
+- **偏好持久化与日志/磁盘卫生**：将 Pro「无卡时低频排队」开关（`pro_wait_queue`）接入 `/api/config` 本地持久化；删除 `main.py` 抢先绑定 `os.devnull` 的重复逻辑使 `ensure_valid_stdio(LOGS_DIR)` 正常写入 `logs/stdio.log`；上传超限 `413` 自动删除半截文件，点击「清理失败/取消」时顺带清理超过 24 小时且未被任务引用的 `data/staging/` 暂存目录。
+- **代码精简与测试加固**：移除未使用的 `FreePoolCooldownPauseError` 与只写不读的 `formDirty`，补齐 `router.py` 的 `Sequence` 类型导入；新增 4 项 TDD 回归测试，全量 **21/21** 单元测试通过。
+
 ## [1.2.0] - 2026-12-18
 
 ### Added

@@ -49,12 +49,22 @@ try {
     & $VenvPy -m pip install -r (Join-Path $ScriptDir "requirements.txt")
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    $SiblingBridge = Join-Path (Split-Path -Parent $ScriptDir) "colab-bridge\src"
+    $SiblingBridgeRoot = Join-Path (Split-Path -Parent $ScriptDir) "colab-bridge"
+    $SiblingBridge = Join-Path $SiblingBridgeRoot "src"
     $VendorBridge = Join-Path $ScriptDir "vendor\colab-bridge\src"
     if ((-not (Test-Path $SiblingBridge)) -and (Test-Path $VendorBridge)) {
-        Write-Host "[*] 检测到独立便携模式：正在安装内置 Google Colab CLI..." -ForegroundColor Yellow
-        & $VenvPy -m pip install "google-colab-cli>=0.8.0" "filelock>=3.12" "html2text>=2024.2" "nbformat>=5.9"
+        Write-Host "[*] 检测到独立便携模式：正在安装/升级内置 Google Colab CLI (>=0.8.1)..." -ForegroundColor Yellow
+        & $VenvPy -m pip install --upgrade "google-colab-cli>=0.8.1" "filelock>=3.12" "html2text>=2024.2" "nbformat>=5.9"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    } elseif (Test-Path $SiblingBridge) {
+        $sibPy = Join-Path $SiblingBridgeRoot ".venv\Scripts\python.exe"
+        if (Test-Path $sibPy) {
+            $cliVer = & $sibPy -c "import importlib.metadata as m; print(m.version('google-colab-cli'))" 2>$null
+            if ($LASTEXITCODE -eq 0 -and $cliVer -and ([version](($cliVer.Trim() -replace '[^0-9.].*','')) -lt [version]"0.8.1")) {
+                Write-Warning "[!] 检测到工作区共享 colab-bridge 的 google-colab-cli 版本过低 ($($cliVer.Trim()) < 0.8.1)。"
+                Write-Warning "    请手动在 colab-bridge 环境执行升级：& `"$sibPy`" -m pip install --upgrade `"google-colab-cli>=0.8.1`""
+            }
+        }
     }
 
     $ffCheck = & $VenvPy -c "import sys; sys.path.insert(0, 'src'); from core.storage_utils import find_ffmpeg_binaries; print(int(find_ffmpeg_binaries()['ok']))" 2>$null

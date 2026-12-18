@@ -17,7 +17,8 @@
     loginFlowId: "",
     simpleMode: true,
     configOpenInSimple: false,
-    formDirty: false,
+    dismissedResumeJobId: "",
+    lastHealthPollAt: 0,
     logPlainMode: true,
     logAutoScrollPaused: false,
     renderedLogJobId: "",
@@ -451,9 +452,10 @@
     }
 
     state.pendingResumeJobId = resumableId;
+    const showResume = Boolean(resumableId && resumableId !== state.dismissedResumeJobId);
     if ($("autoResumeBanner")) {
-      $("autoResumeBanner").hidden = !Boolean(resumableId);
-      if (resumableId && $("autoResumeText")) {
+      $("autoResumeBanner").hidden = !showResume;
+      if (showResume && $("autoResumeText")) {
         $("autoResumeText").textContent = `🔄 检测到可从断点继续的历史任务（${resumableId}），可直接续跑未完成分片。`;
       }
     }
@@ -563,6 +565,13 @@
         body: JSON.stringify({ pro_auto_stop: Boolean(e.target.checked) }),
       }).catch(() => {});
     });
+    $("proWaitQueueCheck")?.addEventListener("change", (e) => {
+      api("/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pro_wait_queue: Boolean(e.target.checked) }),
+      }).catch(() => {});
+    });
 
     $("btnRefreshAccounts")?.addEventListener("click", () => refreshAccounts(true));
     $("btnPoolRefresh")?.addEventListener("click", () => refreshAccounts(true));
@@ -583,18 +592,17 @@
     });
     $("btnRefreshJobs")?.addEventListener("click", refreshJobs);
 
-    // Dirty-form guard: mark form dirty on any user edit in sidebar so background polling never overwrites it
-    const sidebarEl = document.querySelector(".sidebar");
-    sidebarEl?.addEventListener("input", () => { state.formDirty = true; });
-    sidebarEl?.addEventListener("change", () => { state.formDirty = true; });
-
     $("btnCleanupJobs")?.addEventListener("click", async () => {
-      await api("/api/jobs/cleanup", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ scope: "failed" }),
-      });
-      await refreshJobs();
+      try {
+        await api("/api/jobs/cleanup", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ scope: "failed" }),
+        });
+        await refreshJobs();
+      } catch (err) {
+        alert(`清理历史记录失败：${err.message || err}`);
+      }
     });
 
     $("btnOpenOutputs")?.addEventListener("click", () => api("/api/system/open-folder", {
@@ -607,19 +615,31 @@
 
     $("btnCancelJob")?.addEventListener("click", async () => {
       if (!state.activeJobId) return;
-      await api(`/api/jobs/${encodeURIComponent(state.activeJobId)}/cancel`, { method: "POST" });
-      await refreshActiveJob();
+      try {
+        await api(`/api/jobs/${encodeURIComponent(state.activeJobId)}/cancel`, { method: "POST" });
+        await refreshActiveJob();
+      } catch (err) {
+        alert(`停止任务失败：${err.message || err}`);
+      }
     });
 
     $("btnRetryGpuNow")?.addEventListener("click", async () => {
       if (!state.activeJobId) return;
-      await api(`/api/jobs/${encodeURIComponent(state.activeJobId)}/retry-now`, { method: "POST" });
+      try {
+        await api(`/api/jobs/${encodeURIComponent(state.activeJobId)}/retry-now`, { method: "POST" });
+      } catch (err) {
+        alert(`立即重抢失败：${err.message || err}`);
+      }
     });
 
     const releaseRt = async () => {
       if (!state.activeJobId) return;
-      await api(`/api/jobs/${encodeURIComponent(state.activeJobId)}/release`, { method: "POST" });
-      await refreshActiveJob();
+      try {
+        await api(`/api/jobs/${encodeURIComponent(state.activeJobId)}/release`, { method: "POST" });
+        await refreshActiveJob();
+      } catch (err) {
+        alert(`释放运行时失败：${err.message || err}`);
+      }
     };
     $("btnReleaseRuntime")?.addEventListener("click", releaseRt);
     $("btnReleaseWarmLease")?.addEventListener("click", releaseRt);
@@ -662,6 +682,7 @@
       }
     });
     $("btnAutoResumeDismiss")?.addEventListener("click", () => {
+      state.dismissedResumeJobId = state.pendingResumeJobId;
       if ($("autoResumeBanner")) $("autoResumeBanner").hidden = true;
     });
 
@@ -690,14 +711,25 @@
     $("btnAddAccount")?.addEventListener("click", () => loginDlg?.showModal());
     $("btnLoginClose")?.addEventListener("click", () => loginDlg?.close("cancel"));
     $("btnLoginStart")?.addEventListener("click", async () => {
-      const res = await api("/api/accounts/login/start", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ account_hint: $("loginHintInput").value.trim() || null }),
-      });
-      state.loginFlowId = res.data?.flow_id || "";
-      $("loginUrlBox").hidden = false;
-      $("loginAuthUrl").href = res.data?.auth_url || "#";
+      const statusEl = $("loginStatus");
+      if (statusEl) {
+        statusEl.hidden = false;
+        statusEl.textContent = "正在生成 Google 授权链接...";
+      }
+      try {
+        const res = await api("/api/accounts/login/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ account_hint: $("loginHintInput").value.trim() || null }),
+        });
+        state.loginFlowId = res.data?.flow_id || "";
+        $("loginUrlBox").hidden = false;
+        $("loginAuthUrl").href = res.data?.auth_url || "#";
+        if (statusEl) statusEl.textContent = "已生成授权链接，请点击上方链接登录并粘贴回调地址或授权码。";
+      } catch (err) {
+        if (statusEl) statusEl.textContent = `生成授权链接失败：${err.message || err}`;
+        else alert(`生成授权链接失败：${err.message || err}`);
+      }
     });
     $("btnLoginFinish")?.addEventListener("click", async () => {
       const statusEl = $("loginStatus");
@@ -749,8 +781,10 @@
       state.config = cfgRes.config || {};
       if (typeof state.config.ui_simple_mode === "boolean") state.simpleMode = state.config.ui_simple_mode;
       if ($("proAutoStopCheck")) $("proAutoStopCheck").checked = Boolean(state.config.pro_auto_stop);
+      if ($("proWaitQueueCheck")) $("proWaitQueueCheck").checked = Boolean(state.config.pro_wait_queue);
       applySimpleModeUI();
       renderReadiness(healthRes);
+      state.lastHealthPollAt = Date.now();
     } catch (_) {}
     await refreshAccounts(false);
     if (state.config.preferred_mode === "pro" || state.config.preferred_mode === "free") {
@@ -758,13 +792,21 @@
     }
     await refreshJobs();
 
-    state.pollTimer = setInterval(async () => {
+    const pollOnce = async () => {
       try {
-        const h = await api("/api/health");
-        renderReadiness(h);
+        const now = Date.now();
+        if (now - state.lastHealthPollAt >= 15000) {
+          state.lastHealthPollAt = now;
+          const h = await api("/api/health");
+          renderReadiness(h);
+        }
         await refreshJobs();
       } catch (_) {}
-    }, 2500);
+      const hasActive = state.jobs.some((j) => ["running", "waiting_gpu", "awaiting_action"].includes(j.state))
+        || Boolean(state.activeJob && state.activeJob.warm_lease && state.activeJob.warm_lease.active);
+      state.pollTimer = setTimeout(pollOnce, hasActive ? 2500 : 5000);
+    };
+    state.pollTimer = setTimeout(pollOnce, 2500);
   }
 
   global.ColabStudioShell = {

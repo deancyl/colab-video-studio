@@ -336,6 +336,78 @@ class TestCoreBridgeAndPool(unittest.TestCase):
             self.assertNotEqual(seen_sessions[0], seen_sessions[1], "Pro retry epoch must rotate session name")
             self.assertEqual(sess, seen_sessions[1])
 
+    def test_free_t4_probe_raises_quota_and_412_not_suppressed(self) -> None:
+        class _ProbeQuotaAdapter(_FakeAdapter):
+            def __init__(self, mode: str) -> None:
+                super().__init__()
+                self.probe_mode = mode
+
+            def probe_account_eligibility(self, account: str, gpu: str = "T4") -> Dict[str, Any]:
+                if self.probe_mode == "quota":
+                    return {"ok": True, "account": account, "gpu_eligible": False, "assignments_count": 0, "ccu_balance": 0.0}
+                return {"ok": True, "account": account, "gpu_eligible": True, "assignments_count": 1, "ccu_balance": 0.0}
+
+            def adopt_runtime(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"ok": True, "adopted": False}
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1) gpu_eligible=False must raise QUOTA_COOLDOWN without calling exec_code
+            a_quota = _ProbeQuotaAdapter("quota")
+            pool_q = _DummyPool(a_quota, Path(td))
+            with self.assertRaises(BridgeAdapterError) as cm_q:
+                pool_q.acquire_account_free_t4("ve_q1", "free_a", "ve-free-1", threading.Event(), dead_sessions=set())
+            self.assertEqual(cm_q.exception.code, "QUOTA_COOLDOWN")
+            self.assertEqual(len(a_quota.exec_calls), 0)
+
+            # 2) assignments_count>0 and adopt fails must raise TOO_MANY_ASSIGNMENTS without calling exec_code
+            a_412 = _ProbeQuotaAdapter("412")
+            pool_412 = _DummyPool(a_412, Path(td))
+            with self.assertRaises(BridgeAdapterError) as cm_412:
+                pool_412.acquire_account_free_t4("ve_q2", "free_b", "ve-free-2", threading.Event(), dead_sessions=set())
+            self.assertEqual(cm_412.exception.code, "TOO_MANY_ASSIGNMENTS")
+            self.assertEqual(len(a_412.exec_calls), 0)
+
+    def test_cancel_all_and_release_preserves_manager_usability(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fa = _FakeAdapter()
+            pool = _DummyPool(fa, Path(td))
+            jid = "ve_20261218_rel01"
+            (Path(td) / jid).mkdir(parents=True, exist_ok=True)
+            ev = threading.Event()
+            pool._cancel_events[jid] = ev
+            pool._jobs[jid] = {
+                "job_id": jid,
+                "mode": "pro",
+                "gpu": "T4",
+                "high_mem": False,
+                "accounts": ["pro_a"],
+                "state": "running",
+                "touched_pro_sessions": [{"account": "pro_a", "session_name": "s1"}],
+                "logs": [],
+            }
+            res = pool.cancel_all_and_release()
+            self.assertTrue(res.get("ok"))
+            self.assertTrue(ev.is_set())
+            self.assertFalse(pool._shutting_down, "cancel_all_and_release must NOT permanently set _shutting_down")
+            self.assertTrue(any(c["account"] == "pro_a" for c in fa.stop_calls))
+
+    def test_official_mcp_download_error_cleans_part_file_without_nameerror(self) -> None:
+        import urllib.error
+        from core.colab_mcp_client import ColabMCPError, OfficialColabMCPClient
+
+        with tempfile.TemporaryDirectory() as td:
+            dst = Path(td) / "out.mp4"
+            client = OfficialColabMCPClient(token_provider=lambda: "tok")
+
+            class _FailOpener:
+                def open(self, req, timeout=None):
+                    raise urllib.error.URLError("simulated network drop")
+
+            client._build_opener = lambda: _FailOpener()  # type: ignore[method-assign]
+            with self.assertRaises(ColabMCPError):
+                client.download_file({"url": "https://example.invalid", "token": "t"}, "a.mp4", dst)
+            self.assertEqual(list(Path(td).glob("*.part")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

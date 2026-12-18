@@ -420,6 +420,7 @@ class ColabV1BetaClient:
                     params = {"requestId": req_id}
                     continue
                 if err.status == "DEADLINE_EXCEEDED" and time.monotonic() < deadline:
+                    self._sleep(min(2.0, max(0.2, deadline - time.monotonic())))
                     continue
                 raise
 

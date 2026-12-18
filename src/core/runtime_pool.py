@@ -75,10 +75,6 @@ class AccountConflictError(ValueError):
         self.conflicts = conflicts or []
 
 
-class FreePoolCooldownPauseError(RuntimeError):
-    """Raised when Free accounts appear cooled down so the job pauses gracefully with checkpoint preserved."""
-
-
 def validate_mode_and_accounts(
     *,
     mode: str,
@@ -368,28 +364,43 @@ class RuntimePoolMixin:
             return None
         return target
 
-    def shutdown(self) -> None:
-        self._shutting_down = True
+    def cancel_all_and_release(self) -> Dict[str, Any]:
+        """Cancel all active jobs and stop all tracked Pro/Free runtimes without locking _shutting_down."""
+        cancelled_ids: List[str] = []
         with self._lock:
             jids = list(self._jobs.keys())
             threads = list(self._worker_threads.values())
+            for jid, job in self._jobs.items():
+                if job.get("state") in ACTIVE_JOB_STATES:
+                    job["state"] = "cancelled"
+                    job["status_text"] = "已请求释放全部云端运行时，任务已停止（断点已保留）。"
+                    self._save_job_locked(job)
+                    cancelled_ids.append(jid)
             for ev in self._cancel_events.values():
                 ev.set()
             for rev in self._retry_events.values():
                 rev.set()
+            for jid in list(self._warm_lease_gens.keys()):
+                self._warm_lease_gens[jid] = self._warm_lease_gens.get(jid, 0) + 1
             for wl_ev in self._warm_lease_stops.values():
                 wl_ev.set()
         cur_th = threading.current_thread()
         for th in threads:
             if th is not cur_th and th.is_alive():
                 th.join(timeout=3.0)
+        stopped: List[Dict[str, str]] = []
         for jid in jids:
             with contextlib.suppress(Exception):
                 job = self.get_job(jid)
                 if job and (job.get("touched_pro_sessions") or (job.get("warm_lease") or {}).get("active")):
-                    self._stop_all_pro_sessions_for_job(jid)
+                    stopped.extend(self._stop_all_pro_sessions_for_job(jid))
                 if job and job.get("touched_free_sessions"):
-                    self._stop_all_free_sessions_for_job(jid)
+                    stopped.extend(self._stop_all_free_sessions_for_job(jid))
+        return {"ok": True, "cancelled_jobs": cancelled_ids, "stopped_sessions": stopped}
+
+    def shutdown(self) -> None:
+        self._shutting_down = True
+        self.cancel_all_and_release()
 
     # ---------- Pro Warm-Lease Watcher & Reuse ----------
 
@@ -1095,17 +1106,18 @@ class RuntimePoolMixin:
         sess = sess_base if attempt_epoch == 0 else f"{sess_base}-e{attempt_epoch}"
         probe_fn = getattr(self.adapter, "probe_account_eligibility", None)
         if callable(probe_fn):
+            info: Any = None
             with contextlib.suppress(Exception):
                 info = probe_fn(acct, gpu="T4")
-                if isinstance(info, dict) and info.get("ok"):
-                    if not info.get("gpu_eligible", True):
-                        raise BridgeAdapterError(f"账号 {acct} 暂不可申请免费 T4（配额冷却中）", code="QUOTA_COOLDOWN")
-                    if int(info.get("assignments_count") or 0) > 0:
-                        adopted = self._try_adopt_runtime(job_id, acct, "T4", dead_sessions, session_name=sess)
-                        if adopted is not None:
-                            self._record_touched_session(job_id, adopted[0], adopted[1], "free", gpu="T4")
-                            return adopted
-                        raise BridgeAdapterError(f"账号 {acct} 已有网页/远端实例占用 (412)", code="TOO_MANY_ASSIGNMENTS")
+            if isinstance(info, dict) and info.get("ok"):
+                if not info.get("gpu_eligible", True):
+                    raise BridgeAdapterError(f"账号 {acct} 暂不可申请免费 T4（配额冷却中）", code="QUOTA_COOLDOWN")
+                if int(info.get("assignments_count") or 0) > 0:
+                    adopted = self._try_adopt_runtime(job_id, acct, "T4", dead_sessions, session_name=sess)
+                    if adopted is not None:
+                        self._record_touched_session(job_id, adopted[0], adopted[1], "free", gpu="T4")
+                        return adopted
+                    raise BridgeAdapterError(f"账号 {acct} 已有网页/远端实例占用 (412)", code="TOO_MANY_ASSIGNMENTS")
 
         try:
             self.adapter.exec_code(

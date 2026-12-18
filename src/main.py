@@ -23,13 +23,6 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 for _d in (CONFIG_DIR, DATA_DIR, LOGS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
-if sys.stdout is None or sys.stderr is None:
-    _null_fp = open(os.devnull, "w", encoding="utf-8")
-    if sys.stdout is None:
-        sys.stdout = _null_fp
-    if sys.stderr is None:
-        sys.stderr = _null_fp
-
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
@@ -39,10 +32,13 @@ from core.desktop_shell import (  # noqa: E402
     AppShellConfig,
     compute_disk_build_id,
     create_shell_app,
+    ensure_valid_stdio,
     launch_edge_app,
     load_shell_config,
     run_desktop_main,
 )
+
+ensure_valid_stdio(LOGS_DIR)
 from modules.video_enhance.engine_bridge import EngineBridge  # noqa: E402
 from modules.video_enhance.job_manager import VideoEnhanceJobManager  # noqa: E402
 from modules.video_enhance.router import create_video_enhance_router  # noqa: E402
@@ -54,7 +50,7 @@ SHELL_CFG = AppShellConfig(
     mutex_name="Local\\ColabVideoStudioSingleInstanceMutex",
     default_port=18785,
     tray_icon_name="ColabVideoStudio",
-    local_override_keys=("pro_auto_stop", "preferred_mode", "ui_simple_mode"),
+    local_override_keys=("pro_auto_stop", "preferred_mode", "ui_simple_mode", "pro_wait_queue"),
 )
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -73,6 +69,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "colab_mcp_endpoint": DEFAULT_COLAB_MCP_ENDPOINT,
     "colab_mcp_quota_project": "",
     "pro_auto_stop": False,
+    "pro_wait_queue": False,
 }
 
 STARTUP_BUILD_ID = compute_disk_build_id(SRC_DIR)
@@ -146,7 +143,8 @@ def create_app(
 
 def _release_all_gpu_from_tray(app) -> None:
     try:
-        app.state.job_mgr.shutdown()
+        if hasattr(app.state.job_mgr, "cancel_all_and_release"):
+            app.state.job_mgr.cancel_all_and_release()
     except Exception:
         pass
     try:

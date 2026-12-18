@@ -483,7 +483,6 @@
         if (fps && $("veFpsSelect")) $("veFpsSelect").value = fps;
         const qual = btn.getAttribute("data-quality");
         if (qual && $("veQualitySelect")) $("veQualitySelect").value = qual;
-        shell.state.formDirty = false;
         shell.updateSimpleSummary();
         refreshQueueRecommendations();
       });

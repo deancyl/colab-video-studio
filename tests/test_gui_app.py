@@ -141,6 +141,34 @@ class TestGuiAppAndReleaseAudit(unittest.TestCase):
             )
             self.assertEqual(r_conf.status_code, 409)
             self.assertEqual(r_conf.json()["code"], "ACCOUNT_BUSY")
+
+            # /api/runtimes/stop-all must cancel active local jobs without locking _shutting_down
+            r_stop_all2 = client.post("/api/runtimes/stop-all", json={})
+            self.assertEqual(r_stop_all2.status_code, 200)
+            self.assertEqual(app.state.job_mgr.get_job("ve_active_dummy")["state"], "cancelled")
+            self.assertFalse(app.state.job_mgr._shutting_down)
+
+            # min_ccu_guard=0 must be preserved (not coerced to 15.0)
+            r_ccu0 = client.post(
+                "/api/jobs",
+                json={
+                    "sources": [{"path": str(src_mp4)}],
+                    "mode": "pro",
+                    "accounts": ["pro_test_1"],
+                    "account_tiers": {"pro_test_1": "pro"},
+                    "gpu": "T4",
+                    "tasks": ["sr"],
+                    "min_ccu_guard": 0,
+                },
+            )
+            self.assertEqual(r_ccu0.status_code, 200)
+            self.assertEqual(r_ccu0.json()["job"]["min_ccu_guard"], 0.0)
+            jid0 = r_ccu0.json()["job"]["job_id"]
+            for _ in range(100):
+                if client.get(f"/api/jobs/{jid0}").json()["job"]["state"] in {"completed", "failed"}:
+                    break
+                time.sleep(0.05)
+
             app.state.job_mgr.shutdown()
 
     def test_vbs_pure_ascii_and_portable_bundle_zero_pii(self) -> None:

@@ -20,7 +20,6 @@ try:
     from ...core.runtime_pool import (
         ACTIVE_JOB_STATES,
         AccountConflictError,
-        FreePoolCooldownPauseError,
         RuntimePoolMixin,
         VALID_PRO_GPUS,
         WAIT_POLICY_MAP,
@@ -36,7 +35,6 @@ except (ImportError, ValueError):
     from core.runtime_pool import (  # type: ignore
         ACTIVE_JOB_STATES,
         AccountConflictError,
-        FreePoolCooldownPauseError,
         RuntimePoolMixin,
         VALID_PRO_GPUS,
         WAIT_POLICY_MAP,

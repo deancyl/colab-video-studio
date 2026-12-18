@@ -7,10 +7,12 @@ import json
 import mimetypes
 import os
 import re
+import shutil
 import subprocess
+import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Sequence
 
 from fastapi import APIRouter, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -281,15 +283,24 @@ def create_video_enhance_router(
             if not dst.is_relative_to(batch_dir):
                 raise HTTPException(status_code=400, detail="非法文件名")
             written = 0
-            with open(dst, "wb") as out_fh:
-                while True:
-                    chunk = await uf.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    written += len(chunk)
-                    if written > max_bytes:
-                        raise HTTPException(status_code=413, detail=f"文件超过大小限制 ({cfg.get('max_upload_mb', 2048)} MB)")
-                    out_fh.write(chunk)
+            try:
+                with open(dst, "wb") as out_fh:
+                    while True:
+                        chunk = await uf.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > max_bytes:
+                            raise HTTPException(status_code=413, detail=f"文件超过大小限制 ({cfg.get('max_upload_mb', 2048)} MB)")
+                        out_fh.write(chunk)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    if dst.exists():
+                        dst.unlink()
+                with contextlib.suppress(OSError):
+                    if batch_dir.exists() and not any(batch_dir.iterdir()):
+                        batch_dir.rmdir()
+                raise
             saved_paths.append(dst)
 
         try:
@@ -366,7 +377,11 @@ def create_video_enhance_router(
                 chunk_sec=float(payload.get("chunk_sec") or cfg.get("chunk_sec", 10.0)),
                 force_chunk=bool(payload.get("force_chunk", False)),
                 wait_policy=str(payload.get("wait_policy") or "balanced_15m"),
-                min_ccu_guard=float(payload.get("min_ccu_guard") or 15.0),
+                min_ccu_guard=(
+                    float(payload["min_ccu_guard"])
+                    if payload.get("min_ccu_guard") is not None and str(payload.get("min_ccu_guard")).strip() != ""
+                    else 15.0
+                ),
                 pro_auto_stop=bool(payload.get("pro_auto_stop", False)),
                 pro_wait_timeout_sec=float(payload.get("pro_wait_timeout_sec") or 0.0),
                 reuse_warm_job_id=str(payload.get("reuse_warm_job_id") or ""),
@@ -417,10 +432,39 @@ def create_video_enhance_router(
     def api_retry_now(job_id: str):
         return {"ok": job_mgr.trigger_retry_now(job_id)}
 
+    def _cleanup_stale_staging(max_age_sec: float = 86400.0) -> int:
+        referenced: set[Path] = set()
+        for j in job_mgr.list_jobs(limit=500):
+            for it in (j.get("items") or []):
+                sp = str(it.get("source_path") or "").strip()
+                if sp:
+                    with contextlib.suppress(Exception):
+                        referenced.add(Path(sp).resolve())
+        cutoff = time.time() - max_age_sec
+        removed = 0
+        if not staging_root.is_dir():
+            return 0
+        for entry in list(staging_root.iterdir()):
+            if not entry.is_dir():
+                continue
+            with contextlib.suppress(OSError):
+                if entry.stat().st_mtime > cutoff:
+                    continue
+                res_dir = entry.resolve()
+                if not res_dir.is_relative_to(staging_root):
+                    continue
+                if any(ref.is_relative_to(res_dir) for ref in referenced):
+                    continue
+                shutil.rmtree(res_dir, ignore_errors=True)
+                removed += 1
+        return removed
+
     @router.post("/api/jobs/cleanup")
     def api_cleanup_jobs(payload: Optional[Dict[str, Any]] = None):
         scope = str((payload or {}).get("scope") or "failed")
-        return {"ok": True, **job_mgr.cleanup_jobs(scope=scope)}
+        res = job_mgr.cleanup_jobs(scope=scope)
+        staging_deleted = _cleanup_stale_staging()
+        return {"ok": True, **res, "staging_deleted": staging_deleted}
 
     @router.get("/api/jobs/{job_id}/files/{kind}/{filename}")
     def api_serve_job_file(request: Request, job_id: str, kind: str, filename: str, download: bool = Query(default=False)):
