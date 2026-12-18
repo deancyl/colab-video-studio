@@ -144,6 +144,27 @@ def create_app(
     return app
 
 
+def _release_all_gpu_from_tray(app) -> None:
+    try:
+        app.state.job_mgr.shutdown()
+    except Exception:
+        pass
+    try:
+        acc_data = app.state.adapter.list_accounts(refresh_usage=False)
+        for item in (acc_data.get("accounts") if isinstance(acc_data, dict) else []):
+            if isinstance(item, dict) and item.get("account"):
+                try:
+                    app.state.adapter.stop_runtime(
+                        account=str(item["account"]),
+                        session_name=None,
+                        stop_all_for_account=True,
+                    )
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     return run_desktop_main(
         SHELL_CFG,
@@ -158,6 +179,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             runtime_state_override=rt_state,
             log_fn=log_fn,
         ),
+        on_release_gpu=_release_all_gpu_from_tray,
     )
 
 

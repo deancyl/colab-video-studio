@@ -16,6 +16,7 @@ from colab_cli.client import (
 from colab_cli.utils import get_status_code
 
 try:
+    from .colab_v1beta import ColabV1BetaError, extract_error_info_from_body
     from .models import (
         AccountAuthError,
         AccountNotFoundError,
@@ -26,6 +27,7 @@ try:
         parse_iso_datetime,
     )
 except (ImportError, ValueError):
+    from colab_v1beta import ColabV1BetaError, extract_error_info_from_body
     from models import (
         AccountAuthError,
         AccountNotFoundError,
@@ -141,6 +143,33 @@ def active_cooldown_for_account(
     return None
 
 
+def _classify_error_info(
+    reason: Optional[str],
+    rpc_status: Optional[str],
+    *,
+    hardware_bucket: str,
+) -> Optional[Tuple[str, str]]:
+    r = (reason or "").strip().upper()
+    s = (rpc_status or "").strip().upper()
+    if r in ("SERVICE_DISABLED", "USER_PROJECT_DENIED"):
+        return None
+    if r == "NO_RUNTIMES":
+        return ("rate_limit", hardware_bucket)
+    if r == "QUOTA_EXCEEDED_USAGE_TIME":
+        return ("quota", hardware_bucket)
+    if r == "TOO_MANY_ACTIVE_RUNTIMES":
+        return ("too_many_assignments", "ALL")
+    if r in ("DENYLISTED", "ACCESS_TOKEN_SCOPE_INSUFFICIENT"):
+        return ("auth", "ALL")
+    if s == "RESOURCE_EXHAUSTED":
+        return ("quota", hardware_bucket)
+    if s in ("UNAVAILABLE", "DEADLINE_EXCEEDED", "ABORTED"):
+        return ("rate_limit", hardware_bucket)
+    if s == "UNAUTHENTICATED":
+        return ("auth", "ALL")
+    return None
+
+
 def classify_error_for_failover(
     exc: Exception,
     *,
@@ -153,7 +182,19 @@ def classify_error_for_failover(
     if isinstance(exc, AccountAuthError):
         return ("auth", "ALL")
 
+    if isinstance(exc, ColabV1BetaError):
+        return _classify_error_info(exc.reason, exc.status, hardware_bucket=hardware_bucket)
+
     if isinstance(exc, ColabRequestError):
+        err_info = extract_error_info_from_body(exc.response_body)
+        if err_info:
+            classified = _classify_error_info(
+                err_info.get("reason"),
+                err_info.get("status"),
+                hardware_bucket=hardware_bucket,
+            )
+            if classified is not None:
+                return classified
         status = get_status_code(exc)
         body = (exc.response_body or str(exc) or "").lower()
         if status == 412 or "too many" in body:

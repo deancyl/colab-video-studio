@@ -35,6 +35,7 @@ from nbformat.v4 import new_output
 
 try:
     from .auth_manager import AuthManager
+    from .colab_v1beta import ColabV1BetaClient, ColabV1BetaError, V1BetaSpecKey
     from .models import (
         AccountAuthError,
         AccountNotFoundError,
@@ -68,6 +69,7 @@ try:
     )
 except (ImportError, ValueError):
     from auth_manager import AuthManager
+    from colab_v1beta import ColabV1BetaClient, ColabV1BetaError, V1BetaSpecKey
     from models import (
         AccountAuthError,
         AccountNotFoundError,
@@ -363,6 +365,7 @@ class ColabService:
         runtime_factory: Optional[Callable[..., Any]] = None,
         contents_factory: Optional[Callable[[SessionRecord], Any]] = None,
         kernel_api_factory: Optional[Callable[[], Any]] = None,
+        v1beta_client_factory: Optional[Callable[[str, str], Any]] = None,
     ) -> None:
         self.paths = paths
         self.repo = repo
@@ -371,6 +374,7 @@ class ColabService:
         self.auth_manager = auth_manager
         self.router = router or AccountRouter()
         self._client_factory = client_factory or self._default_client_factory
+        self._v1beta_client_factory = v1beta_client_factory or self._default_v1beta_client_factory
         self._runtime_factory = runtime_factory or self._default_runtime_factory
         self._contents_factory = contents_factory or self._default_contents_factory
         # Only enable live HTTP kernel REST checks by default when using real ColabRuntime
@@ -451,13 +455,23 @@ class ColabService:
 
             local_by_ep = {s.endpoint: s for s in self.repo.list_sessions(pending.account)}
             target_acc = (pending.accelerator or "NONE").upper()
+            target_rt_id = (pending.runtime_id or "").strip()
             matched = None
-            for item in assignments:
-                if item.endpoint in local_by_ep:
-                    continue
-                if _accelerator_to_str(getattr(item, "accelerator", "")).upper() == target_acc:
-                    matched = item
-                    break
+            if target_rt_id:
+                for item in assignments:
+                    if item.endpoint in local_by_ep:
+                        continue
+                    ep = str(getattr(item, "endpoint", "") or "")
+                    if ep == target_rt_id or ep.endswith(f"/{target_rt_id}"):
+                        matched = item
+                        break
+            if matched is None:
+                for item in assignments:
+                    if item.endpoint in local_by_ep:
+                        continue
+                    if _accelerator_to_str(getattr(item, "accelerator", "")).upper() == target_acc:
+                        matched = item
+                        break
 
             if matched is not None:
                 proxy = matched.runtime_proxy_info
@@ -552,6 +566,25 @@ class ColabService:
     def _default_client_factory(self, account: str) -> Client:
         session = self.auth_manager.get_authorized_session(account)
         return Client(Prod(), session, logger=logger)
+
+    def _default_v1beta_client_factory(self, account: str, quota_project: str) -> ColabV1BetaClient:
+        session = self.auth_manager.get_authorized_session(account)
+        return ColabV1BetaClient(session, quota_project=quota_project, sleep=self._sleep)
+
+    def _get_v1beta_client(self, account: str) -> Optional[Any]:
+        backend = (self.config.api_backend or "auto").strip().lower()
+        if backend == "legacy":
+            return None
+        qp = (self.config.v1beta_quota_projects or {}).get(account.lower())
+        if not qp:
+            if backend == "v1beta":
+                raise ColabBridgeError(
+                    f"Account '{account}' has no v1beta_quota_projects entry configured for api_backend='v1beta'.",
+                    code="V1BETA_QUOTA_PROJECT_MISSING",
+                    details={"account": account},
+                )
+            return None
+        return self._v1beta_client_factory(account, qp)
 
     def _call_client_with_transport_retry(
         self,
@@ -913,6 +946,24 @@ class ColabService:
     def _is_adoptable_assign_error(exc: Exception) -> bool:
         if isinstance(exc, TimeoutError):
             return True
+        if isinstance(exc, ColabV1BetaError):
+            details.update(exc.to_details())
+            r = (exc.reason or "").upper()
+            if r == "NO_RUNTIMES":
+                code = "NO_RUNTIMES"
+            elif r == "QUOTA_EXCEEDED_USAGE_TIME" or exc.status == "RESOURCE_EXHAUSTED":
+                code = "QUOTA_EXCEEDED"
+            elif r == "TOO_MANY_ACTIVE_RUNTIMES":
+                code = "TOO_MANY_ASSIGNMENTS"
+            elif r == "DENYLISTED":
+                code = "ACCOUNT_DENYLISTED"
+            elif r in ("ACCESS_TOKEN_SCOPE_INSUFFICIENT",) or exc.status == "UNAUTHENTICATED":
+                code = "NEED_AUTH"
+            elif r in ("SERVICE_DISABLED", "USER_PROJECT_DENIED"):
+                code = "V1BETA_SERVICE_DISABLED"
+            else:
+                code = "COLAB_API_ERROR"
+            return ColabBridgeError(str(exc), code=code, details=details)
         if isinstance(exc, ColabRequestError):
             status = get_status_code(exc)
             if status in (502, 503, 504):
@@ -1036,6 +1087,9 @@ class ColabService:
                     "INVALID_HARDWARE_REQUEST",
                     "LOW_CCU_PROTECTION",
                     "NEED_AUTH",
+                    "ACCOUNT_DENYLISTED",
+                    "V1BETA_SERVICE_DISABLED",
+                    "V1BETA_QUOTA_PROJECT_MISSING",
                 }:
                     raise
                 if wait_budget > 0:
@@ -1192,46 +1246,105 @@ class ColabService:
                 while self.repo.get_session(cand.account, chosen_session) is not None:
                     chosen_session = f"s-{uuid.uuid4().hex[:8]}"
 
+            v1beta_client = self._get_v1beta_client(cand.account)
+            v1beta_active = v1beta_client is not None
+            v1beta_spec = V1BetaSpecKey.from_colab_bridge(hw_label, high_mem=high_mem) if v1beta_active else None
+
             if probe_eligibility and hw_label != "CPU":
-                probe = self.probe_account_eligibility(cand.account, gpu=hw_label)
-                if probe.get("ok"):
-                    if not probe.get("gpu_eligible", True):
-                        inelig_exc = ColabBridgeError(
-                            f"Account '{cand.account}' is currently ineligible for {hw_label} per ccu-info.",
-                            code="GPU_INELIGIBLE",
-                            details={"account": cand.account, "hardware": hw_label, "probe": probe},
+                v1beta_checked = False
+                if v1beta_active and v1beta_spec is not None:
+                    try:
+                        specs = v1beta_client.list_specs()
+                        match_spec = next(
+                            (
+                                s
+                                for s in specs
+                                if s.key.accelerator.upper() == v1beta_spec.accelerator.upper()
+                                and s.key.shape == v1beta_spec.shape
+                            ),
+                            None,
                         )
-                        last_error = inelig_exc
-                        exp_iso = (
-                            self._record_account_cooldown(cand.account, "rate_limit", bucket)
-                            if record_rate_limit_cooldown
-                            else utc_now_iso()
-                        )
-                        failover_history.append(
-                            {
-                                "account": cand.account,
-                                "reason": "gpu_ineligible",
-                                "cooldown_bucket": bucket,
-                                "cooldown_until": exp_iso,
-                                "message": inelig_exc.message,
-                            }
-                        )
-                        if explicit_acc is not None or not auto_failover or idx == len(candidates) - 1:
-                            raise inelig_exc
-                        continue
-                    if int(probe.get("assignments_count") or 0) > 0 and adopt_existing:
-                        adopted = self.adopt_runtime(
-                            cand.account,
-                            session_name=chosen_session,
-                            gpu=gpu,
-                            tpu=tpu,
-                            high_mem=high_mem,
-                        )
-                        if adopted is not None:
-                            adopted["failover_history"] = failover_history
-                            return adopted
+                        v1beta_checked = True
+                        if match_spec is not None and not match_spec.eligible:
+                            inelig_exc = ColabBridgeError(
+                                f"Account '{cand.account}' is currently ineligible for {hw_label} per v1beta runtimespecs.",
+                                code="GPU_INELIGIBLE",
+                                details={"account": cand.account, "hardware": hw_label, "backend": "v1beta"},
+                            )
+                            last_error = inelig_exc
+                            exp_iso = (
+                                self._record_account_cooldown(cand.account, "rate_limit", bucket)
+                                if record_rate_limit_cooldown
+                                else utc_now_iso()
+                            )
+                            failover_history.append(
+                                {
+                                    "account": cand.account,
+                                    "reason": "gpu_ineligible",
+                                    "cooldown_bucket": bucket,
+                                    "cooldown_until": exp_iso,
+                                    "message": inelig_exc.message,
+                                }
+                            )
+                            if explicit_acc is not None or not auto_failover or idx == len(candidates) - 1:
+                                raise inelig_exc
+                            continue
+                    except ColabV1BetaError as vb_exc:
+                        if (
+                            (self.config.api_backend or "auto") == "auto"
+                            and vb_exc.reason in ("SERVICE_DISABLED", "USER_PROJECT_DENIED")
+                        ):
+                            logger.info(
+                                "v1beta runtimespecs disabled for '%s' (%s); falling back to legacy colab_cli backend.",
+                                cand.account,
+                                vb_exc.reason,
+                            )
+                            v1beta_active = False
+                        else:
+                            raise self._wrap_error(vb_exc, account=cand.account, failover_history=failover_history) from vb_exc
+
+                if not v1beta_checked:
+                    probe = self.probe_account_eligibility(cand.account, gpu=hw_label)
+                    if probe.get("ok"):
+                        if not probe.get("gpu_eligible", True):
+                            inelig_exc = ColabBridgeError(
+                                f"Account '{cand.account}' is currently ineligible for {hw_label} per ccu-info.",
+                                code="GPU_INELIGIBLE",
+                                details={"account": cand.account, "hardware": hw_label, "probe": probe},
+                            )
+                            last_error = inelig_exc
+                            exp_iso = (
+                                self._record_account_cooldown(cand.account, "rate_limit", bucket)
+                                if record_rate_limit_cooldown
+                                else utc_now_iso()
+                            )
+                            failover_history.append(
+                                {
+                                    "account": cand.account,
+                                    "reason": "gpu_ineligible",
+                                    "cooldown_bucket": bucket,
+                                    "cooldown_until": exp_iso,
+                                    "message": inelig_exc.message,
+                                }
+                            )
+                            if explicit_acc is not None or not auto_failover or idx == len(candidates) - 1:
+                                raise inelig_exc
+                            continue
+                        if int(probe.get("assignments_count") or 0) > 0 and adopt_existing:
+                            adopted = self.adopt_runtime(
+                                cand.account,
+                                session_name=chosen_session,
+                                gpu=gpu,
+                                tpu=tpu,
+                                high_mem=high_mem,
+                            )
+                            if adopted is not None:
+                                adopted["failover_history"] = failover_history
+                                return adopted
 
             notebook_hash = uuid.uuid4()
+            req_id = str(uuid.uuid4())
+            rt_id = f"cb-{uuid.uuid4().hex[:10]}" if v1beta_active else None
             pending_rec = PendingAssignRecord(
                 account=cand.account,
                 session_name=chosen_session,
@@ -1240,35 +1353,71 @@ class ColabService:
                 variant=_variant_to_str(variant),
                 machine_shape=_shape_value_to_label(shape if shape is not None else 0),
                 created_at=utc_now_iso(),
+                request_id=req_id,
+                runtime_id=rt_id,
             )
             self.repo.upsert_pending_assign(pending_rec)
+            used_backend = "legacy"
             try:
-                resp = self._call_client_with_transport_retry(
-                    cand.account,
-                    lambda c: c.assign(
-                        notebook_hash,
-                        variant=variant,
-                        accelerator=accelerator,
-                        shape=shape,
-                    ),
-                    max_retries=2,
-                    base_delay=1.0,
-                    op_name="assign",
-                )
-                proxy = resp.runtime_proxy_info
-                exp_at = proxy.expires_at().isoformat() if hasattr(proxy, "expires_at") else None
-                resp_acc = _accelerator_to_str(getattr(resp, "accelerator", accelerator))
-                resp_var = _variant_to_str(getattr(resp, "variant", variant))
-                shape_label = _shape_value_to_label(shape if shape is not None else getattr(resp, "machine_shape", 0))
+                if v1beta_active and v1beta_spec is not None:
+                    try:
+                        v1_rt = v1beta_client.create_runtime(
+                            v1beta_spec,
+                            runtime_id=rt_id,
+                            request_id=req_id,
+                        )
+                        used_backend = "v1beta"
+                        endpoint_val = v1_rt.endpoint
+                        proxy_url = v1_rt.url
+                        proxy_token = v1_rt.token
+                        exp_at = v1_rt.expire_time.isoformat() if v1_rt.expire_time else None
+                        resp_acc = v1_rt.accelerator
+                        resp_var = v1_rt.variant
+                        shape_label = v1_rt.machine_shape
+                    except ColabV1BetaError as vb_exc:
+                        if (
+                            (self.config.api_backend or "auto") == "auto"
+                            and vb_exc.reason in ("SERVICE_DISABLED", "USER_PROJECT_DENIED")
+                        ):
+                            logger.info(
+                                "v1beta create_runtime disabled for '%s' (%s); falling back to legacy colab_cli.",
+                                cand.account,
+                                vb_exc.reason,
+                            )
+                            v1beta_active = False
+                        else:
+                            raise
+
+                if not v1beta_active:
+                    resp = self._call_client_with_transport_retry(
+                        cand.account,
+                        lambda c: c.assign(
+                            notebook_hash,
+                            variant=variant,
+                            accelerator=accelerator,
+                            shape=shape,
+                        ),
+                        max_retries=2,
+                        base_delay=1.0,
+                        op_name="assign",
+                    )
+                    proxy = resp.runtime_proxy_info
+                    endpoint_val = resp.endpoint
+                    proxy_url = proxy.url
+                    proxy_token = proxy.token
+                    exp_at = proxy.expires_at().isoformat() if hasattr(proxy, "expires_at") else None
+                    resp_acc = _accelerator_to_str(getattr(resp, "accelerator", accelerator))
+                    resp_var = _variant_to_str(getattr(resp, "variant", variant))
+                    shape_label = _shape_value_to_label(shape if shape is not None else getattr(resp, "machine_shape", 0))
 
                 now_iso = utc_now_iso()
                 record = SessionRecord(
                     account=cand.account,
                     session_name=chosen_session,
-                    endpoint=resp.endpoint,
+                    endpoint=endpoint_val,
                     notebook_hash=str(notebook_hash),
-                    url=proxy.url,
-                    token=proxy.token,
+                    url=proxy_url,
+                    token=proxy_token,
                     token_expires_at=exp_at,
                     accelerator=resp_acc,
                     variant=resp_var,
@@ -1294,6 +1443,7 @@ class ColabService:
 
                 res_payload: Dict[str, Any] = {
                     "ok": True,
+                    "api_backend": used_backend,
                     "account": record.account,
                     "session_name": record.session_name,
                     "endpoint": record.endpoint,
@@ -1378,6 +1528,24 @@ class ColabService:
                 code="TOO_MANY_ASSIGNMENTS",
                 details=details,
             )
+        if isinstance(exc, ColabV1BetaError):
+            details.update(exc.to_details())
+            r = (exc.reason or "").upper()
+            if r == "NO_RUNTIMES":
+                code = "NO_RUNTIMES"
+            elif r == "QUOTA_EXCEEDED_USAGE_TIME" or exc.status == "RESOURCE_EXHAUSTED":
+                code = "QUOTA_EXCEEDED"
+            elif r == "TOO_MANY_ACTIVE_RUNTIMES":
+                code = "TOO_MANY_ASSIGNMENTS"
+            elif r == "DENYLISTED":
+                code = "ACCOUNT_DENYLISTED"
+            elif r in ("ACCESS_TOKEN_SCOPE_INSUFFICIENT",) or exc.status == "UNAUTHENTICATED":
+                code = "NEED_AUTH"
+            elif r in ("SERVICE_DISABLED", "USER_PROJECT_DENIED"):
+                code = "V1BETA_SERVICE_DISABLED"
+            else:
+                code = "COLAB_API_ERROR"
+            return ColabBridgeError(str(exc), code=code, details=details)
         if isinstance(exc, ColabRequestError):
             status = get_status_code(exc)
             details["status_code"] = status

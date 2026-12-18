@@ -813,6 +813,10 @@ class ColabBridgeAdapter:
         )
         return res if isinstance(res, dict) else {"accounts": []}
 
+    def remove_account(self, account: str) -> Dict[str, Any]:
+        res = self._call("remove_account", {"account": account}, timeout_sec=30.0)
+        return res if isinstance(res, dict) else {"ok": True, "account": account}
+
     def list_runtimes(self, account: Optional[str] = None, sync_remote: bool = True) -> Dict[str, Any]:
         if account and self._should_use_official_mcp(account):
             try:

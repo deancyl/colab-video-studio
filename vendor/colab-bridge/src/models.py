@@ -122,11 +122,21 @@ class BridgeConfig:
     pro_idle_ttl_sec: int = 900
     watchdog_interval_sec: int = 60
     heavy_gpu_block_on_low_ccu: bool = True
+    api_backend: str = "auto"  # "auto" | "v1beta" | "legacy"
+    v1beta_quota_projects: Dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: Any) -> "BridgeConfig":
         if not isinstance(data, dict):
             return cls()
+        raw_backend = str(data.get("api_backend") or "auto").strip().lower()
+        api_backend = raw_backend if raw_backend in ("auto", "v1beta", "legacy") else "auto"
+        raw_qp = data.get("v1beta_quota_projects")
+        qp_map = (
+            {str(k).strip().lower(): str(v).strip() for k, v in raw_qp.items() if str(k).strip() and str(v).strip()}
+            if isinstance(raw_qp, dict)
+            else {}
+        )
         return cls(
             routing_policy=str(data.get("routing_policy") or "cost_aware"),
             default_timeout_sec=max(10, int(data.get("default_timeout_sec", 120) or 120)),
@@ -139,6 +149,8 @@ class BridgeConfig:
             pro_idle_ttl_sec=max(0, int(data.get("pro_idle_ttl_sec", 900) if data.get("pro_idle_ttl_sec") is not None else 900)),
             watchdog_interval_sec=max(10, int(data.get("watchdog_interval_sec", 60) or 60)),
             heavy_gpu_block_on_low_ccu=bool(data.get("heavy_gpu_block_on_low_ccu", True)),
+            api_backend=api_backend,
+            v1beta_quota_projects=qp_map,
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -252,6 +264,8 @@ class PendingAssignRecord:
     variant: str = "DEFAULT"
     machine_shape: str = "Standard"
     created_at: str = field(default_factory=utc_now_iso)
+    request_id: Optional[str] = None
+    runtime_id: Optional[str] = None
 
     @classmethod
     def from_dict(cls, data: Any) -> "PendingAssignRecord":
@@ -265,6 +279,8 @@ class PendingAssignRecord:
             variant=str(data.get("variant") or "DEFAULT"),
             machine_shape=str(data.get("machine_shape") or "Standard"),
             created_at=str(data.get("created_at") or utc_now_iso()),
+            request_id=data.get("request_id"),
+            runtime_id=data.get("runtime_id"),
         )
 
     def to_dict(self) -> Dict[str, Any]:

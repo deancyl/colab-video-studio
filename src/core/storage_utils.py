@@ -88,6 +88,28 @@ def safe_read_json(path: Path) -> Optional[Dict[str, Any]]:
         return None
 
 
+def append_bounded_log(path: Path, line: str, *, max_bytes: int = 2_000_000, keep_bytes: int = 1_000_000) -> None:
+    """Append a UTF-8 log line while capping file size to prevent unbounded growth."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(line)
+    with contextlib.suppress(OSError):
+        if path.is_file() and path.stat().st_size > max_bytes:
+            raw = path.read_bytes()
+            tail = raw[-max(1, keep_bytes):]
+            nl = tail.find(b"\n")
+            if nl >= 0 and nl + 1 < len(tail):
+                tail = tail[nl + 1:]
+            tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:6]}.tmp")
+            try:
+                tmp.write_bytes(tail)
+                atomic_replace_with_retry(tmp, path)
+            finally:
+                with contextlib.suppress(OSError):
+                    if tmp.exists():
+                        tmp.unlink()
+
+
 def find_ffmpeg_binaries() -> Dict[str, Any]:
     """Locate ffmpeg and ffprobe across env vars, PATH, and standard Windows install dirs."""
     env_ff = (os.environ.get("FFMPEG_BIN") or "").strip()

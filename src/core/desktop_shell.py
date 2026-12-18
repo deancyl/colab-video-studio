@@ -6,13 +6,16 @@ import argparse
 import contextlib
 import ctypes
 import hashlib
+import importlib.metadata
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -29,10 +32,60 @@ from fastapi.staticfiles import StaticFiles
 
 try:
     from .bridge_adapter import BridgeAdapterError
-    from .storage_utils import atomic_write_json, find_ffmpeg_binaries, safe_read_json
+    from .storage_utils import append_bounded_log, atomic_write_json, find_ffmpeg_binaries, safe_read_json
 except (ImportError, ValueError):
     from core.bridge_adapter import BridgeAdapterError  # type: ignore
-    from core.storage_utils import atomic_write_json, find_ffmpeg_binaries, safe_read_json  # type: ignore
+    from core.storage_utils import append_bounded_log, atomic_write_json, find_ffmpeg_binaries, safe_read_json  # type: ignore
+
+
+MIN_COLAB_CLI_VERSION = (0, 8, 1)
+
+
+def _parse_ver_tuple(ver: str) -> Tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", str(ver or ""))[:3]]
+    return tuple(nums) if nums else (0, 0, 0)
+
+
+def detect_colab_cli_info(adapter: Any) -> Dict[str, Any]:
+    """Read installed google-colab-cli version from local or sibling bridge .venv with zero subprocess cost."""
+    ver = ""
+    try:
+        ver = importlib.metadata.version("google-colab-cli")
+    except Exception:
+        pass
+    if not ver and hasattr(adapter, "resolve_runtime_paths"):
+        with contextlib.suppress(Exception):
+            resolved = adapter.resolve_runtime_paths()
+            py_exe = Path(str((resolved or {}).get("python") or ""))
+            if py_exe.is_file():
+                sp = py_exe.parent.parent / "Lib" / "site-packages"
+                if sp.is_dir():
+                    for d in sorted(sp.glob("google_colab_cli-*.dist-info"), reverse=True):
+                        m = re.search(r"google_colab_cli-([0-9][0-9A-Za-z._-]*)\.dist-info$", d.name)
+                        if m:
+                            ver = m.group(1)
+                            break
+    outdated = bool(ver and _parse_ver_tuple(ver) < MIN_COLAB_CLI_VERSION)
+    return {
+        "colab_cli_version": ver or "unknown",
+        "colab_cli_min_version": "0.8.1",
+        "colab_cli_outdated": outdated,
+    }
+
+
+def ensure_valid_stdio(logs_dir: Path) -> None:
+    """Protect pythonw.exe (where sys.stdout/sys.stderr are None) from crashing uvicorn/print."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        fp = open(logs_dir / "stdio.log", "a", encoding="utf-8", errors="replace")
+    except OSError:
+        fp = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = fp
+    if sys.stderr is None:
+        sys.stderr = fp
 
 
 @dataclass
@@ -139,6 +192,8 @@ def create_shell_app(
     @api.get("/api/health")
     def api_health():
         disk_id = compute_disk_build_id(src_dir)
+        stale = bool(disk_id != startup_build_id)
+        cli_info = detect_colab_cli_info(adapter)
         return {
             "ok": True,
             "app": shell_cfg.app_id,
@@ -147,7 +202,9 @@ def create_shell_app(
             "port": runtime_state.get("port", shell_cfg.default_port),
             "build_id": startup_build_id,
             "disk_build_id": disk_id,
-            "needs_restart": bool(disk_id != startup_build_id),
+            "build_stale": stale,
+            "needs_restart": stale,
+            **cli_info,
             "ffmpeg": find_ffmpeg_binaries(),
             "bridge": adapter.health_check(),
             "mcp": adapter.get_mcp_status_summary() if hasattr(adapter, "get_mcp_status_summary") else {},
@@ -258,6 +315,17 @@ def create_shell_app(
         except BridgeAdapterError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @api.post("/api/accounts/remove")
+    def api_remove_account(payload: Dict[str, Any]):
+        account = str((payload or {}).get("account") or "").strip()
+        if not account:
+            raise HTTPException(status_code=400, detail="account 不能为空")
+        try:
+            res = adapter.remove_account(account=account)
+            return {"ok": True, "data": res}
+        except BridgeAdapterError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @api.post("/api/runtimes/stop")
     def api_stop_runtime(payload: Dict[str, Any]):
         account = str(payload.get("account") or "").strip()
@@ -270,6 +338,33 @@ def create_shell_app(
             return {"ok": True, "data": res}
         except BridgeAdapterError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.post("/api/runtimes/stop-all")
+    def api_stop_all_runtimes():
+        stopped: List[str] = []
+        errors: List[str] = []
+        try:
+            acc_data = adapter.list_accounts(refresh_usage=False)
+            accounts = [
+                str(a.get("account") or a.get("name") or "").strip()
+                for a in (acc_data.get("accounts") if isinstance(acc_data, dict) else [])
+                if isinstance(a, dict)
+            ]
+            accounts = [a for a in accounts if a]
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"拉取账号列表失败: {exc}") from exc
+
+        def _stop_one(acct: str) -> None:
+            try:
+                adapter.stop_runtime(account=acct, session_name=None, stop_all_for_account=True)
+                stopped.append(acct)
+            except Exception as exc:
+                errors.append(f"{acct}: {exc}")
+
+        if accounts:
+            with ThreadPoolExecutor(max_workers=min(4, len(accounts))) as pool:
+                list(pool.map(_stop_one, accounts))
+        return {"ok": True, "stopped_accounts": sorted(stopped), "errors": errors}
 
     @api.post("/api/system/open-url")
     def api_open_url(payload: Dict[str, Any]):
@@ -494,7 +589,10 @@ def find_available_port(start_port: int = 18785, max_tries: int = 25) -> int:
     for offset in range(max_tries):
         port = start_port + offset
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 sock.bind(("127.0.0.1", port))
                 return port
@@ -524,6 +622,7 @@ def run_tray_main_loop(
     job_mgr: Any,
     cleanup_fn: Callable[[], None],
     log_fn: Callable[[str], None],
+    on_release_gpu: Optional[Callable[[], None]] = None,
 ) -> None:
     try:
         import pystray
@@ -547,18 +646,30 @@ def run_tray_main_loop(
             if os.name == "nt":
                 subprocess.Popen(["explorer.exe", str(job_mgr.jobs_dir)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+        def on_release(_icon, _item):
+            if callable(on_release_gpu):
+                log_fn("托盘请求：释放全部云端 GPU 算力...")
+                threading.Thread(target=on_release_gpu, daemon=True).start()
+
         def on_exit(icon, _item):
+            log_fn("托盘请求：安全退出并释放云端算力...")
             stop_event.set()
-            job_mgr.shutdown()
-            cleanup_fn()
-            icon.stop()
+            with contextlib.suppress(Exception):
+                job_mgr.shutdown()
+            with contextlib.suppress(Exception):
+                cleanup_fn()
+            with contextlib.suppress(Exception):
+                icon.stop()
             os._exit(0)
 
-        menu = pystray.Menu(
+        items = [
             pystray.MenuItem(f"打开 {shell_cfg.app_title}", on_open, default=True),
             pystray.MenuItem("打开输出目录", on_open_jobs),
-            pystray.MenuItem("退出程序", on_exit),
-        )
+        ]
+        if callable(on_release_gpu):
+            items.append(pystray.MenuItem("释放云端 GPU（停止全部算力）", on_release))
+        items.append(pystray.MenuItem("退出程序（释放算力）", on_exit))
+        menu = pystray.Menu(*items)
         tooltip = shell_cfg.tray_tooltip or f"{shell_cfg.app_title} ({shell_cfg.app_subtitle})"
         icon = pystray.Icon(shell_cfg.tray_icon_name, img, tooltip, menu)
 
@@ -584,7 +695,9 @@ def run_desktop_main(
     config_file: Path,
     default_config: Dict[str, Any],
     app_factory: Callable[[Dict[str, Any], Dict[str, Any], Callable[[str], None]], FastAPI],
+    on_release_gpu: Optional[Callable[[FastAPI], None]] = None,
 ) -> int:
+    ensure_valid_stdio(logs_dir)
     parser = argparse.ArgumentParser(description=shell_cfg.app_title)
     parser.add_argument("--port", type=int, default=0, help="Override listen port")
     parser.add_argument("--no-browser", action="store_true", help="Run server without opening desktop GUI window")
@@ -594,11 +707,20 @@ def run_desktop_main(
     def log_line(msg: str) -> None:
         line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n"
         with contextlib.suppress(Exception):
-            logs_dir.mkdir(parents=True, exist_ok=True)
-            with open(logs_dir / "app.log", "a", encoding="utf-8") as fh:
-                fh.write(line)
+            append_bounded_log(logs_dir / "app.log", line)
         with contextlib.suppress(Exception):
             print(msg, flush=True)
+
+    def _sys_excepthook(exc_type, exc_val, exc_tb) -> None:
+        tb = "".join(traceback.format_exception(exc_type, exc_val, exc_tb))
+        log_line(f"[UNCAUGHT] {tb.strip()}")
+
+    def _thread_excepthook(t_args) -> None:
+        tb = "".join(traceback.format_exception(t_args.exc_type, t_args.exc_value, t_args.exc_traceback))
+        log_line(f"[THREAD_UNCAUGHT:{getattr(t_args.thread, 'name', '?')}] {tb.strip()}")
+
+    sys.excepthook = _sys_excepthook
+    threading.excepthook = _thread_excepthook
 
     runtime_state: Dict[str, Any] = {
         "port": shell_cfg.default_port,
@@ -634,7 +756,7 @@ def run_desktop_main(
     log_line(f"{shell_cfg.app_title} 启动 (PID={os.getpid()}, URL={app_url})")
 
     threading.Thread(
-        target=lambda: uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning"),
+        target=lambda: uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning", log_config=None),
         daemon=True,
     ).start()
 
@@ -645,6 +767,7 @@ def run_desktop_main(
 
         threading.Thread(target=_open_when_ready, daemon=True).start()
 
+    tray_release_cb = (lambda: on_release_gpu(app)) if callable(on_release_gpu) else None
     try:
         if args.no_tray:
             while not stop_event.is_set():
@@ -658,6 +781,7 @@ def run_desktop_main(
                 job_mgr=app.state.job_mgr,
                 cleanup_fn=cleanup_runtime_files,
                 log_fn=log_line,
+                on_release_gpu=tray_release_cb,
             )
     except KeyboardInterrupt:
         pass

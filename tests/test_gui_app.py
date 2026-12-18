@@ -51,7 +51,32 @@ class TestGuiAppAndReleaseAudit(unittest.TestCase):
             r_health = client.get("/api/health").json()
             self.assertEqual(r_health["app"], "colab-video-gui")
             self.assertFalse(r_health["needs_restart"])
+            self.assertFalse(r_health["build_stale"])
+            self.assertIn("colab_cli_version", r_health)
+            self.assertIn("colab_cli_outdated", r_health)
             self.assertTrue(r_health["ffmpeg"]["ok"])
+
+            # Verify remove_account and stop-all routes exist and enforce validation
+            removed: List[str] = []
+            stopped_all_accts: List[str] = []
+            fake_adapter.remove_account = lambda account: (removed.append(account) or {"ok": True, "removed": account})  # type: ignore[method-assign]
+            orig_stop = fake_adapter.stop_runtime
+            def _wrapped_stop(**kw):
+                if kw.get("stop_all_for_account"):
+                    stopped_all_accts.append(str(kw.get("account") or ""))
+                return orig_stop(**kw)
+            fake_adapter.stop_runtime = _wrapped_stop  # type: ignore[method-assign]
+
+            r_rem_bad = client.post("/api/accounts/remove", json={"account": ""})
+            self.assertEqual(r_rem_bad.status_code, 400)
+            r_rem = client.post("/api/accounts/remove", json={"account": "free_test_1"})
+            self.assertEqual(r_rem.status_code, 200)
+            self.assertEqual(removed, ["free_test_1"])
+
+            r_stop_all = client.post("/api/runtimes/stop-all", json={})
+            self.assertEqual(r_stop_all.status_code, 200)
+            self.assertTrue(r_stop_all.json()["ok"])
+            self.assertIn("pro_test_1", stopped_all_accts)
 
             r_cat = client.get("/api/video-enhance/catalog").json()
             self.assertTrue(r_cat["ok"])

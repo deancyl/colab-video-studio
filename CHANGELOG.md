@@ -2,6 +2,18 @@
 
 本项目的所有重要变更都将记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.2.0] - 2026-12-18
+
+### Added
+- **桌面外壳与托盘止费升级**：
+  - `src/core/desktop_shell.py` 托盘右键新增「释放云端 GPU（停止全部算力）」菜单项，引入 `ensure_valid_stdio()` 防 `pythonw.exe` 无流崩溃、Windows `SO_EXCLUSIVEADDRUSE` 独占端口探测、`sys/threading.excepthook` 崩溃落盘，以及 `storage_utils.append_bounded_log()` 有界日志；
+  - 新增零子进程 `detect_colab_cli_info()`（直接读取 `.venv` `dist-info`，0ms 开销），在 `/api/health` 暴露统一字段 `build_stale`（兼容 `needs_restart`）与 `colab_cli_outdated`，前端自动展示旧版 `google-colab-cli < 0.8.1` 升级提醒条；
+  - 新增 `POST /api/accounts/remove` 与 `POST /api/runtimes/stop-all`，前端顶栏增加「🛑 释放全部运行时」紧急止费按钮，账号行新增单账号「释放」与「解绑」按钮。
+- **Pro 抢卡容错与傻瓜最优场景预设**：
+  - `src/core/runtime_pool.py` 补齐 Pro 路径 `pro_session_epochs` 会话名轮换、`403` 180s 专用冷却、可选 60s 低频 0-CCU Pro 排卡（含前端「立即重抢」毫秒唤醒）；
+  - `src/modules/video_enhance/job_manager.py` 将 Free 多账号 `401` 授权异常升级为连续 2 次复检确认防误踢，并对并行 `manifest.json` 写入加锁修复了极少数多号同时完片时的状态覆盖竞态；
+  - 极简首页升级为 4 张带能力/速度胶囊徽章的「傻瓜场景最优预设卡」，并引入 `formDirty` 脏表单守卫防止后台轮询冲掉用户正在编辑的参数。
+
 ## [1.1.1] - 2026-12-18
 
 ### Fixed

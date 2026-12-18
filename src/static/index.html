@@ -23,6 +23,7 @@
       <span id="enginePill" class="pill pro-only-control">引擎加载中...</span>
       <button type="button" id="btnRefreshAccounts" class="btn small pro-only-control">刷新账号</button>
       <button type="button" id="btnAddAccount" class="btn small">+ 绑定账号</button>
+      <button type="button" id="btnStopAllRuntimes" class="btn small" title="一键释放全部已绑定账号的在线云端运行时以停止计费">🛑 释放全部运行时</button>
       <button type="button" id="btnOpenOutputs" class="btn small">打开输出目录</button>
       <button type="button" id="btnShutdown" class="btn small danger">安全退出</button>
     </div>
@@ -47,6 +48,12 @@
     <div class="banner-row">
       <span>⚠️ 检测到后台服务运行的是旧版本代码，磁盘已有更新。请安全退出并重新启动桌面端。</span>
       <button type="button" id="btnBannerShutdown" class="btn small danger">一键安全退出以重启</button>
+    </div>
+  </div>
+
+  <div id="cliVersionBanner" class="alert-box warn sticky-banner" hidden role="status" aria-live="polite">
+    <div class="banner-row">
+      <span id="cliVersionBannerText">⚠️ 当前 google-colab-cli 版本过低（需 >= 0.8.1），请重新运行 install.ps1 升级以避免连接被拒。</span>
     </div>
   </div>
 
@@ -151,6 +158,12 @@
               <span>完片立即停机</span>
             </label>
           </div>
+          <div class="check-row" style="margin-top:6px;">
+            <label class="inline-check" for="proWaitQueueCheck" title="Pro 机房暂缺卡时每 60s 低频询问一次，最多等 30 分钟；等待期间不分配机器、0 CCU 消耗">
+              <input type="checkbox" id="proWaitQueueCheck">
+              <span>无卡时低频排队（60s · 0 CCU）</span>
+            </label>
+          </div>
         </div>
       </section>
 
@@ -176,11 +189,23 @@
               <span>补帧 RIFE</span>
             </label>
           </div>
-          <div class="ve-quick-presets">
-            <button type="button" class="btn xs ve-preset-chip" data-tasks="denoise,sr,vfi">三合一全套</button>
-            <button type="button" class="btn xs ve-preset-chip" data-tasks="sr">仅超分</button>
-            <button type="button" class="btn xs ve-preset-chip" data-tasks="vfi">仅 60fps 补帧</button>
-            <button type="button" class="btn xs ve-preset-chip" data-tasks="denoise,sr">降噪+超分</button>
+          <div class="ve-scenario-cards" role="group" aria-label="傻瓜场景最优预设">
+            <button type="button" class="ve-scenario-card ve-preset-chip active" data-tasks="denoise,sr,vfi" data-scene="auto" data-scale="2" data-fps="60" data-quality="balanced">
+              <div class="ve-sc-head"><strong>✨ 全能自动高清</strong><span class="ve-sc-badge free">推荐</span></div>
+              <div class="ve-sc-desc">自动识别场景 · 降噪+2×超分+60fps</div>
+            </button>
+            <button type="button" class="ve-scenario-card ve-preset-chip" data-tasks="sr,vfi" data-scene="anime" data-scale="2" data-fps="60" data-quality="balanced">
+              <div class="ve-sc-head"><strong>🎨 动漫二次元丝滑</strong><span class="ve-sc-badge">专模</span></div>
+              <div class="ve-sc-desc">Anime 线条超分 · 60fps 流畅补帧</div>
+            </button>
+            <button type="button" class="ve-scenario-card ve-preset-chip" data-tasks="denoise,sr" data-scene="lowlight_old" data-scale="2" data-fps="60" data-quality="hq">
+              <div class="ve-sc-head"><strong>📼 老片/夜景精修</strong><span class="ve-sc-badge">降噪</span></div>
+              <div class="ve-sc-desc">SCUNet AI 去颗粒 + 2× 清晰重建</div>
+            </button>
+            <button type="button" class="ve-scenario-card ve-preset-chip" data-tasks="vfi" data-scene="auto" data-scale="2" data-fps="60" data-quality="fast">
+              <div class="ve-sc-head"><strong>⚡ 极速纯补帧</strong><span class="ve-sc-badge">最快</span></div>
+              <div class="ve-sc-desc">仅 RIFE v4.25 转场感知补至 60fps</div>
+            </button>
           </div>
         </div>
 

@@ -206,6 +206,7 @@ class VideoEnhanceJobManager(RuntimePoolMixin):
         wait_policy: str = "balanced_15m",
         min_ccu_guard: float = 15.0,
         pro_auto_stop: bool = False,
+        pro_wait_timeout_sec: float = 0.0,
         reuse_warm_job_id: str = "",
         force_interrupt: bool = False,
         allow_parallel: bool = False,
@@ -328,6 +329,7 @@ class VideoEnhanceJobManager(RuntimePoolMixin):
             "wait_policy": wp_key,
             "min_ccu_guard": max(0.0, float(min_ccu_guard or 0.0)),
             "pro_auto_stop": bool(pro_auto_stop),
+            "pro_wait_timeout_sec": max(0.0, float(pro_wait_timeout_sec or 0.0)),
             "state": "running",
             "stage_step": 0,
             "status_text": "正在本地分析视频并准备分片..." if len(valid_sources) == 1 else f"正在本地准备 {len(valid_sources)} 个视频队列...",
@@ -719,20 +721,21 @@ class VideoEnhanceJobManager(RuntimePoolMixin):
         if not local_out.is_file() or local_out.stat().st_size == 0:
             raise RuntimeError(f"下载增强切片失败或文件为空: {local_out}")
 
-        chunk["status"] = "done"
-        chunk["progress_pct"] = 100.0
-        chunk["stage"] = "completed"
-        chunk["account"] = acct
-        chunk["gpu"] = gpu
-        self.engine.update_chunk_status(
-            mf_path,
-            chunk_id=chunk_id,
-            status="done",
-            account=acct,
-            gpu=gpu,
-            local_out=str(local_out),
-            meta=final_meta or None,
-        )
+        with self._lock:
+            chunk["status"] = "done"
+            chunk["progress_pct"] = 100.0
+            chunk["stage"] = "completed"
+            chunk["account"] = acct
+            chunk["gpu"] = gpu
+            self.engine.update_chunk_status(
+                mf_path,
+                chunk_id=chunk_id,
+                status="done",
+                account=acct,
+                gpu=gpu,
+                local_out=str(local_out),
+                meta=final_meta or None,
+            )
         self._refresh_chunks_snapshot(job_id, manifests)
         self._log(job_id, f"✅ [{acct} · {gpu}] {item_id}/{chunk_id} 增强并落盘完成")
 
@@ -804,6 +807,7 @@ class VideoEnhanceJobManager(RuntimePoolMixin):
         fatal_lock = threading.Lock()
         dead_sessions: set = set()
         cooldown_until: Dict[str, float] = {}
+        auth_fail_counts: Dict[str, int] = {}
 
         def _set_acc_state(acct: str, **kw: Any) -> None:
             with self._lock:
@@ -914,10 +918,17 @@ class VideoEnhanceJobManager(RuntimePoolMixin):
                         kind = classify_acquire_error(msg_s, code_s)
 
                         if kind == "auth":
-                            _set_acc_state(acct, state="auth_error", status="Google 授权失效（已交由其他号接力）")
-                            self._log(job_id, f"⚠️ [{acct}] 授权失效，已将 {chunk['chunk_id']} 退回队列交由池内其他账号接力。")
-                            break
+                            auth_fail_counts[acct] = auth_fail_counts.get(acct, 0) + 1
+                            if auth_fail_counts[acct] >= 2:
+                                _set_acc_state(acct, state="auth_error", status="Google 授权失效（已复检确认，交由其他号接力）")
+                                self._log(job_id, f"⚠️ [{acct}] 连续 2 次授权失效，已将 {chunk['chunk_id']} 退回队列交由池内其他账号接力。")
+                                break
+                            cooldown_until[acct] = time.monotonic() + 8.0
+                            _set_acc_state(acct, state="cooldown", status="授权波动，8s 后复检一次...")
+                            self._log(job_id, f"⚠️ [{acct}] 首次遇授权波动，8s 后自动复检一次以防误踢。")
+                            continue
 
+                        auth_fail_counts[acct] = 0
                         if is_non_retryable_remote_error(msg_s, code_s):
                             with fatal_lock:
                                 fatal_errors.append(exc)
@@ -933,8 +944,18 @@ class VideoEnhanceJobManager(RuntimePoolMixin):
                             warm_sess = None
                         epoch += 1
 
-                        delay_s = self.t4_too_many_cooldown_sec if kind == "too_many" else (
-                            self.t4_quota_cooldown_sec if kind == "quota" else min(25.0, self.t4_retry_schedule_sec[min(epoch - 1, len(self.t4_retry_schedule_sec) - 1)])
+                        delay_s = (
+                            self.t4_forbidden_cooldown_sec
+                            if kind == "forbidden_transient"
+                            else (
+                                self.t4_too_many_cooldown_sec
+                                if kind == "too_many"
+                                else (
+                                    self.t4_quota_cooldown_sec
+                                    if kind == "quota"
+                                    else min(25.0, self.t4_retry_schedule_sec[min(epoch - 1, len(self.t4_retry_schedule_sec) - 1)])
+                                )
+                            )
                         )
                         if max_wait_sec > 0 and (time.monotonic() - start_mono) + delay_s >= max_wait_sec:
                             _set_acc_state(acct, state="timeout", status=f"已超时: {msg_s[:50]}")
@@ -986,6 +1007,7 @@ class VideoEnhanceJobManager(RuntimePoolMixin):
             cancel_ev,
             fallback_gpus=fallback_gpus,
             min_ccu_guard=float(job.get("min_ccu_guard") or 0.0),
+            pro_wait_timeout_sec=float(job.get("pro_wait_timeout_sec") or 0.0),
         )
         if hw_fb is not None:
             with self._lock:

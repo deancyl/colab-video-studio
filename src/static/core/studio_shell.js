@@ -17,6 +17,7 @@
     loginFlowId: "",
     simpleMode: true,
     configOpenInSimple: false,
+    formDirty: false,
     logPlainMode: true,
     logAutoScrollPaused: false,
     renderedLogJobId: "",
@@ -183,6 +184,17 @@
     if ($("readyBridgeText")) $("readyBridgeText").textContent = bOk ? "② Colab 通道就绪" : "② 请先运行 install.ps1";
     if ($("readyMediaDot")) $("readyMediaDot").className = `ready-dot ${ffOk ? "ok" : "err"}`;
     if ($("readyMediaText")) $("readyMediaText").textContent = ffOk ? "③ FFmpeg & 增强引擎就绪" : "③ 本地缺少 FFmpeg";
+    const cliBanner = $("cliVersionBanner");
+    if (cliBanner) {
+      const outdated = Boolean(h.colab_cli_outdated);
+      cliBanner.hidden = !outdated;
+      if (outdated && $("cliVersionBannerText")) {
+        $("cliVersionBannerText").textContent = `⚠️ 当前 google-colab-cli 为 ${h.colab_cli_version || "旧版"}（要求 >= ${h.colab_cli_min_version || "0.8.1"}），请重新运行 install.ps1 升级以避免连接被拒。`;
+      }
+    }
+    if ($("restartBanner")) {
+      $("restartBanner").hidden = !Boolean(h.build_stale ?? h.needs_restart);
+    }
   }
 
   function renderAccounts() {
@@ -230,15 +242,72 @@
       nameSpan.title = acc.email || acc.account;
       left.append(cb, nameSpan);
 
+      const right = document.createElement("div");
+      right.className = "account-item-right";
       const badge = document.createElement("span");
       badge.className = `pill ${tier === "pro" ? "pro" : "free"}`;
+      const hasActiveRt = Boolean(acc.active_runtimes && acc.active_runtimes.length);
       if (tier === "pro") {
         const ccu = acc.ccu_balance != null ? ` · ${Number(acc.ccu_balance).toFixed(1)} CCU` : "";
         badge.textContent = `PRO${ccu}`;
       } else {
-        badge.textContent = (acc.active_runtimes && acc.active_runtimes.length) ? "FREE · 运行中" : "FREE";
+        badge.textContent = hasActiveRt ? "FREE · 运行中" : "FREE";
       }
-      row.append(left, badge);
+      right.appendChild(badge);
+
+      if (hasActiveRt) {
+        const stopBtn = document.createElement("button");
+        stopBtn.type = "button";
+        stopBtn.className = "btn xs";
+        stopBtn.textContent = "释放";
+        stopBtn.title = `立即释放账号 ${acc.account} 的在线云端运行时`;
+        stopBtn.addEventListener("click", async (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          stopBtn.disabled = true;
+          try {
+            await api("/api/runtimes/stop", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ account: acc.account, stop_all_for_account: true }),
+            });
+            await refreshAccounts(true);
+          } catch (err) {
+            alert(`释放失败：${err.message || err}`);
+          } finally {
+            stopBtn.disabled = false;
+          }
+        });
+        right.appendChild(stopBtn);
+      }
+
+      const rmBtn = document.createElement("button");
+      rmBtn.type = "button";
+      rmBtn.className = "btn xs pro-only-control";
+      rmBtn.textContent = "解绑";
+      rmBtn.title = `从本地解绑账号 ${acc.account}`;
+      rmBtn.addEventListener("click", async (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (!window.confirm(`确认解绑 Colab 账号「${acc.account}」吗？`)) return;
+        rmBtn.disabled = true;
+        try {
+          await api("/api/accounts/remove", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ account: acc.account }),
+          });
+          state.selectedAccounts.delete(acc.account);
+          await refreshAccounts(true);
+        } catch (err) {
+          alert(`解绑失败：${err.message || err}`);
+        } finally {
+          rmBtn.disabled = false;
+        }
+      });
+      right.appendChild(rmBtn);
+
+      row.append(left, right);
       wrap.appendChild(row);
     }
     renderReadiness(state.health);
@@ -497,7 +566,27 @@
 
     $("btnRefreshAccounts")?.addEventListener("click", () => refreshAccounts(true));
     $("btnPoolRefresh")?.addEventListener("click", () => refreshAccounts(true));
+    $("btnStopAllRuntimes")?.addEventListener("click", async () => {
+      if (!window.confirm("确认立即释放全部已绑定账号的在线云端运行时以停止计费吗？")) return;
+      const btn = $("btnStopAllRuntimes");
+      if (btn) btn.disabled = true;
+      try {
+        const res = await api("/api/runtimes/stop-all", { method: "POST" });
+        const cnt = Array.isArray(res.stopped_accounts) ? res.stopped_accounts.length : 0;
+        await refreshAccounts(true);
+        if (cnt > 0) alert(`已向 ${cnt} 个账号发送释放运行时指令。`);
+      } catch (err) {
+        alert(`释放全部运行时失败：${err.message || err}`);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
     $("btnRefreshJobs")?.addEventListener("click", refreshJobs);
+
+    // Dirty-form guard: mark form dirty on any user edit in sidebar so background polling never overwrites it
+    const sidebarEl = document.querySelector(".sidebar");
+    sidebarEl?.addEventListener("input", () => { state.formDirty = true; });
+    sidebarEl?.addEventListener("change", () => { state.formDirty = true; });
 
     $("btnCleanupJobs")?.addEventListener("click", async () => {
       await api("/api/jobs/cleanup", {
@@ -695,6 +784,7 @@
         wait_policy: $("waitPolicySelect")?.value || "balanced_15m",
         min_ccu_guard: Number($("minCcuGuardInput")?.value || 15),
         pro_auto_stop: Boolean($("proAutoStopCheck")?.checked),
+        pro_wait_timeout_sec: Boolean($("proWaitQueueCheck")?.checked) ? 1800 : 0,
         reuse_warm_job_id: state.reuseWarmJobId || "",
       };
     },

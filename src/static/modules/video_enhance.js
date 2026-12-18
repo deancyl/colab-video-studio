@@ -469,10 +469,21 @@
 
     document.querySelectorAll(".ve-preset-chip").forEach((btn) => {
       btn.addEventListener("click", () => {
+        document.querySelectorAll(".ve-scenario-card").forEach((c) => c.classList.remove("active"));
+        btn.classList.add("active");
         const set = new Set((btn.getAttribute("data-tasks") || "").split(",").filter(Boolean));
         if ($("veTaskDenoise")) $("veTaskDenoise").checked = set.has("denoise");
         if ($("veTaskSr")) $("veTaskSr").checked = set.has("sr");
         if ($("veTaskVfi")) $("veTaskVfi").checked = set.has("vfi");
+        const sc = btn.getAttribute("data-scene");
+        if (sc && $("veSceneSelect")) $("veSceneSelect").value = sc;
+        const scl = btn.getAttribute("data-scale");
+        if (scl && $("veScaleSelect")) $("veScaleSelect").value = scl;
+        const fps = btn.getAttribute("data-fps");
+        if (fps && $("veFpsSelect")) $("veFpsSelect").value = fps;
+        const qual = btn.getAttribute("data-quality");
+        if (qual && $("veQualitySelect")) $("veQualitySelect").value = qual;
+        shell.state.formDirty = false;
         shell.updateSimpleSummary();
         refreshQueueRecommendations();
       });

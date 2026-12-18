@@ -368,6 +368,7 @@ def create_video_enhance_router(
                 wait_policy=str(payload.get("wait_policy") or "balanced_15m"),
                 min_ccu_guard=float(payload.get("min_ccu_guard") or 15.0),
                 pro_auto_stop=bool(payload.get("pro_auto_stop", False)),
+                pro_wait_timeout_sec=float(payload.get("pro_wait_timeout_sec") or 0.0),
                 reuse_warm_job_id=str(payload.get("reuse_warm_job_id") or ""),
                 force_interrupt=bool(payload.get("force_interrupt", False)),
                 allow_parallel=bool(payload.get("allow_parallel", False)),

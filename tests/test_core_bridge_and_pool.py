@@ -278,6 +278,64 @@ class TestCoreBridgeAndPool(unittest.TestCase):
         finally:
             adapter.close()
 
+    def test_append_bounded_log_truncates_safely(self) -> None:
+        from core.storage_utils import append_bounded_log
+
+        with tempfile.TemporaryDirectory() as td:
+            log_path = Path(td) / "app.log"
+            for i in range(40):
+                append_bounded_log(log_path, f"line-{i:03d} " + ("x" * 80) + "\n", max_bytes=1200, keep_bytes=600)
+            raw = log_path.read_bytes()
+            self.assertLessEqual(len(raw), 1200)
+            self.assertIn(b"line-039", raw)
+
+    def test_pro_session_epochs_and_low_freq_wait_queue_retry_now(self) -> None:
+        seen_sessions: List[str] = []
+
+        class _WaitOnceAdapter:
+            def list_accounts(self, refresh_usage: bool = False):
+                return {"accounts": [{"account": "pro_a", "tier": "pro"}]}
+
+            def create_runtime(self, **kwargs):
+                seen_sessions.append(str(kwargs.get("session_name") or ""))
+                if len(seen_sessions) == 1:
+                    raise BridgeAdapterError("503 Service Unavailable", code="SERVICE_UNAVAILABLE")
+                return {"ok": True, "gpu": "L4", "session_name": kwargs["session_name"]}
+
+            def exec_code(self, **kwargs):
+                return {"ok": True, "stdout": '{"ready": true, "has_gpu": true, "gpus": ["GPU 0: L4"]}\n'}
+
+            def stop_runtime(self, **kwargs):
+                return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as td:
+            pool = _DummyPool(_WaitOnceAdapter(), Path(td))
+            jid = "ve_20261218_wait01"
+            (Path(td) / jid).mkdir(parents=True, exist_ok=True)
+            pool._jobs[jid] = {
+                "job_id": jid,
+                "mode": "pro",
+                "gpu": "L4",
+                "high_mem": False,
+                "accounts": ["pro_a"],
+                "state": "running",
+                "logs": [],
+            }
+            pool.pro_assign_retry_delays_sec = ()
+            pool._retry_events[jid] = threading.Event()
+            # Trigger retry_now shortly after entering 60s wait queue
+            threading.Timer(0.15, lambda: pool.trigger_retry_now(jid)).start()
+            acct, sess, eff_gpu, _fb = pool.acquire_pro_session(
+                jid,
+                threading.Event(),
+                pro_wait_timeout_sec=120.0,
+            )
+            self.assertEqual(acct, "pro_a")
+            self.assertEqual(eff_gpu, "L4")
+            self.assertEqual(len(seen_sessions), 2)
+            self.assertNotEqual(seen_sessions[0], seen_sessions[1], "Pro retry epoch must rotate session name")
+            self.assertEqual(sess, seen_sessions[1])
+
 
 if __name__ == "__main__":
     unittest.main()

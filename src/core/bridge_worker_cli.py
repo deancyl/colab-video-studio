@@ -262,6 +262,12 @@ def _dispatch_with_service(svc: Any, action: str, params: Dict[str, Any]) -> Any
             stop_all_for_account=bool(params.get("stop_all_for_account", False)),
         )
 
+    if action == "remove_account":
+        acct = str(params.get("account") or "").strip()
+        if not acct:
+            raise ValueError("remove_account requires account")
+        return svc.auth_manager.remove_account(acct)
+
     if action == "upload_file":
         return svc.upload_file(
             local_path=str(params["local_path"]),

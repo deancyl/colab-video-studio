@@ -1,5 +1,10 @@
 # Colab Video Studio — 迭代日志 (ITERATION_LOG)
 
+## 2026-12-18 · v1.2.0 全家族统一底座母版升级（跨 6 会话优胜劣汰整合）
+- 吸收 `colab-image-gui`、`colab-qwen4-gui`、`colab-a2t-gui`、`colab-minimax-h3-gui` 实证优点：托盘一键释放 GPU、`ensure_valid_stdio()`、`SO_EXCLUSIVEADDRUSE`、有界日志、`excepthook`、零子进程 CLI `>=0.8.1` 检测、GUI 解绑账号 + 顶栏一键释放全部运行时、Pro `pro_session_epochs` + 0-CCU 低频排卡、`401` 二次复检、`403` 180s 冷却、4 张傻瓜场景预设卡与脏表单守卫。
+- 修复 Free 多账号并行完片时 `update_chunk_status()` 未加锁导致的 `manifest.json` 竞态丢失。
+- 同步沉淀 `templates/colab-studio-core/` 只读标准底座与 `scripts/sync-colab-core.ps1` 漂移检测脚本，并完成 `colab-image-gui` 的 `SO_EXCLUSIVEADDRUSE` + `excepthook` 反哺。
+
 ## 2026-12-18 · v1.1.1 Pro 预登记防暗烧与常驻 Worker 传输异常自愈
 - `src/core/runtime_pool.py`：新增 `_record_pending_pro_session` / `_clear_pending_pro_session`，在 `create_runtime()` 前预落盘 `pending` Pro 会话，堵住分配/探活窗口内超时或崩溃导致的 Pro 暗烧 CCU 漏洞。
 - `src/core/bridge_adapter.py`：新增 `_is_transport_pool_error()`，遇到休眠/代理切换导致的 SSL/Socket 连接池损坏时立即淘汰重建常驻 worker（幂等读自动重试一次），业务报错保持复用。

@@ -199,6 +199,7 @@ class RuntimePoolMixin:
         t4_retry_schedule_sec: Optional[Sequence[float]] = None,
         t4_quota_cooldown_sec: float = 600.0,
         t4_too_many_cooldown_sec: float = 180.0,
+        t4_forbidden_cooldown_sec: float = 180.0,
         pro_assign_retry_delays_sec: Optional[Sequence[float]] = None,
     ) -> None:
         self.adapter = adapter
@@ -214,12 +215,14 @@ class RuntimePoolMixin:
         self.t4_retry_schedule_sec = tuple(t4_retry_schedule_sec or (8.0, 12.0, 18.0, 25.0))
         self.t4_quota_cooldown_sec = max(5.0, float(t4_quota_cooldown_sec))
         self.t4_too_many_cooldown_sec = max(5.0, float(t4_too_many_cooldown_sec))
+        self.t4_forbidden_cooldown_sec = max(5.0, float(t4_forbidden_cooldown_sec))
         self.pro_assign_retry_delays_sec = tuple(pro_assign_retry_delays_sec or (6.0, 12.0))
 
         self._lock = threading.Lock()
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._cancel_events: Dict[str, threading.Event] = {}
         self._retry_events: Dict[str, threading.Event] = {}
+        self._pro_session_epochs: Dict[Tuple[str, str], int] = {}
         self._worker_threads: Dict[str, threading.Thread] = {}
         self._warm_lease_gens: Dict[str, int] = {}
         self._warm_lease_stops: Dict[str, threading.Event] = {}
@@ -875,6 +878,14 @@ class RuntimePoolMixin:
 
     # ---------- High-Level Session Acquirers ----------
 
+    def _next_pro_session_name(self, job_id: str, acct: str) -> str:
+        key = (job_id, acct)
+        with self._lock:
+            epoch = self._pro_session_epochs.get(key, 0)
+            self._pro_session_epochs[key] = epoch + 1
+        base = f"{self.session_prefix}-pro-{job_id[-6:]}"
+        return base if epoch == 0 else f"{base}-e{epoch}"
+
     def acquire_pro_session(
         self,
         job_id: str,
@@ -882,131 +893,171 @@ class RuntimePoolMixin:
         *,
         fallback_gpus: Optional[List[str]] = None,
         min_ccu_guard: float = 0.0,
+        pro_wait_timeout_sec: float = 0.0,
+        pro_wait_interval_sec: float = 60.0,
     ) -> Tuple[str, str, str, Optional[Dict[str, Any]]]:
-        """Acquire a verified GPU Pro session, supporting warm-lease reuse, CCU guard, adopt, and L4->T4 fallback."""
+        """Acquire a verified GPU Pro session, supporting warm-lease reuse, CCU guard, adopt, L4->T4 fallback, and optional 0-CCU low-freq wait queue."""
         job = self.get_job(job_id) or {}
         gpu = str(job.get("gpu") or "L4").strip().upper()
         high_mem = bool(job.get("high_mem"))
-        candidates = self._ordered_accounts(job)
-        warm_rt = job.get("active_runtime") if isinstance(job.get("active_runtime"), dict) else None
         probe_fn = getattr(self.adapter, "probe_account_eligibility", None)
         last_err: Optional[Exception] = None
         dead_sessions: set = set()
+        wait_deadline = time.monotonic() + max(0.0, float(pro_wait_timeout_sec)) if pro_wait_timeout_sec > 0 else 0.0
+        wait_round = 0
 
-        for acct in candidates:
-            if cancel_ev.is_set() or self._shutting_down:
-                raise InterruptedError("任务已取消")
+        while True:
+            wait_round += 1
+            job = self.get_job(job_id) or job
+            candidates = self._ordered_accounts(job)
+            warm_rt = job.get("active_runtime") if isinstance(job.get("active_runtime"), dict) else None
+            saw_retryable_capacity = False
 
-            if callable(probe_fn) and min_ccu_guard > 0:
-                try:
-                    p_info = probe_fn(acct, gpu=gpu)
-                    if isinstance(p_info, dict) and p_info.get("ok") and p_info.get("ccu_balance") is not None:
-                        bal = float(p_info["ccu_balance"])
-                        if bal < min_ccu_guard:
-                            self._log(
-                                job_id,
-                                f"🛡️ Pro 账号 {acct} 余额 {bal:.1f} CCU 低于止损红线 ({min_ccu_guard:.1f} CCU)，跳过以防烧穿额度。",
-                            )
-                            continue
-                except Exception:
-                    pass
-
-            warm_sess = (
-                str(warm_rt.get("session_name") or "")
-                if (warm_rt and str(warm_rt.get("account") or "") == acct)
-                else ""
-            )
-            if warm_sess:
-                try:
-                    res = self.adapter.exec_code(
-                        account=acct,
-                        session_name=warm_sess,
-                        code=build_gpu_ready_probe_code(self.remote_workdir),
-                        gpu=gpu,
-                        high_mem=high_mem,
-                        auto_create=False,
-                        timeout_sec=45.0,
-                    )
-                    if probe_result_has_gpu(res):
-                        self._log(job_id, f"🔥 [{acct}] 命中 Pro 热机复用（{warm_sess}），零冷启直连！")
-                        self._record_touched_session(job_id, acct, warm_sess, "pro", gpu=gpu)
-                        return acct, warm_sess, gpu, None
-                except Exception:
-                    warm_sess = ""
-
-            sess = f"{self.session_prefix}-pro-{job_id[-6:]}"
-            retry_delays = self.pro_assign_retry_delays_sec
-            attempts = 1 + len(retry_delays)
-            fb_list = [g for g in (fallback_gpus or []) if g and g.upper() != gpu]
-
-            for attempt_idx in range(attempts):
+            for acct in candidates:
                 if cancel_ev.is_set() or self._shutting_down:
                     raise InterruptedError("任务已取消")
-                tag = f"（第 {attempt_idx + 1}/{attempts} 次）" if attempt_idx > 0 else ""
-                fb_note = f"（备选 {'/'.join(fb_list)}）" if fb_list else ""
-                self._log(job_id, f"[{acct}] 正在连接 Pro {gpu}{fb_note} 运行时（{sess}）{tag}...")
 
-                created_ok = False
-                self._record_pending_pro_session(job_id, acct, sess)
-                try:
-                    create_res = self.adapter.create_runtime(
-                        account=acct,
-                        session_name=sess,
-                        gpu=gpu,
-                        high_mem=high_mem,
-                        fallback_gpus=fb_list or None,
-                    )
-                    created_ok = True
-                    hw_fb = create_res.get("hardware_fallback") if isinstance(create_res, dict) else None
-                    eff_gpu = str(
-                        (hw_fb.get("to") if isinstance(hw_fb, dict) else None)
-                        or create_res.get("gpu")
-                        or create_res.get("hardware")
-                        or gpu
-                    ).strip().upper()
-                    if isinstance(hw_fb, dict):
-                        self._log(job_id, f"⚠️ [{acct}] {hw_fb.get('from', gpu)} 暂不可用，已自动降级分配为 {eff_gpu}。")
-                    ready_res = self.adapter.exec_code(
-                        account=acct,
-                        session_name=sess,
-                        code=build_gpu_ready_probe_code(self.remote_workdir),
-                        gpu=eff_gpu,
-                        high_mem=high_mem,
-                        auto_create=False,
-                        timeout_sec=45.0,
-                    )
-                    self._record_touched_session(job_id, acct, sess, "pro", gpu=eff_gpu)
-                    if not probe_result_has_gpu(ready_res):
-                        self._release_failed_pro_session(job_id, acct, sess, True)
-                        raise RuntimeError(f"Pro 账号 {acct} 分配到无卡 CPU 运行时，已立即停机止损")
-                    return acct, sess, eff_gpu, hw_fb
-                except Exception as exc:
-                    last_err = exc
-                    low_e = str(exc).lower()
-                    code_e = str(getattr(exc, "code", "") or "").lower()
-                    is_hard = any(t in low_e or t in code_e for t in ("401", "need_auth", "invalid_hardware", "412", "too_many"))
-                    is_definite_reject = is_hard or any(t in low_e or t in code_e for t in ("quota", "ineligible", "usage limit"))
-                    if (not created_ok) and is_definite_reject:
-                        self._clear_pending_pro_session(job_id, acct, sess)
-                    is_ambig = (not is_hard) and any(t in low_e or t in code_e for t in ("timed out", "timeout", "503", "502", "504", "connection"))
+                if callable(probe_fn) and min_ccu_guard > 0:
+                    try:
+                        p_info = probe_fn(acct, gpu=gpu)
+                        if isinstance(p_info, dict) and p_info.get("ok") and p_info.get("ccu_balance") is not None:
+                            bal = float(p_info["ccu_balance"])
+                            if bal < min_ccu_guard:
+                                self._log(
+                                    job_id,
+                                    f"🛡️ Pro 账号 {acct} 余额 {bal:.1f} CCU 低于止损红线 ({min_ccu_guard:.1f} CCU)，跳过以防烧穿额度。",
+                                )
+                                continue
+                    except Exception:
+                        pass
 
-                    if is_ambig:
-                        for cand_g in [gpu, *fb_list]:
-                            adopted = self._try_adopt_runtime(job_id, acct, cand_g, dead_sessions, session_name=sess)
-                            if adopted is not None:
-                                self._record_touched_session(job_id, adopted[0], adopted[1], "pro", gpu=cand_g)
-                                fb_info = {"from": gpu, "to": cand_g} if cand_g != gpu else None
-                                return adopted[0], adopted[1], cand_g, fb_info
+                warm_sess = (
+                    str(warm_rt.get("session_name") or "")
+                    if (warm_rt and str(warm_rt.get("account") or "") == acct)
+                    else ""
+                )
+                if warm_sess:
+                    try:
+                        res = self.adapter.exec_code(
+                            account=acct,
+                            session_name=warm_sess,
+                            code=build_gpu_ready_probe_code(self.remote_workdir),
+                            gpu=gpu,
+                            high_mem=high_mem,
+                            auto_create=False,
+                            timeout_sec=45.0,
+                        )
+                        if probe_result_has_gpu(res):
+                            self._log(job_id, f"🔥 [{acct}] 命中 Pro 热机复用（{warm_sess}），零冷启直连！")
+                            self._record_touched_session(job_id, acct, warm_sess, "pro", gpu=gpu)
+                            return acct, warm_sess, gpu, None
+                    except Exception:
+                        warm_sess = ""
 
-                    if is_failover_error(str(exc), str(getattr(exc, "code", "") or "")) and attempt_idx < len(retry_delays):
-                        wait_s = retry_delays[attempt_idx]
-                        self._log(job_id, f"⏳ Pro 账号 {acct} 遇瞬态波动，{wait_s:.0f}s 后重试...")
-                        if wait_s > 0 and cancel_ev.wait(wait_s):
-                            raise InterruptedError("任务已取消")
-                        continue
-                    if is_failover_error(str(exc), str(getattr(exc, "code", "") or "")):
+                retry_delays = self.pro_assign_retry_delays_sec
+                attempts = 1 + len(retry_delays)
+                fb_list = [g for g in (fallback_gpus or []) if g and g.upper() != gpu]
+
+                for attempt_idx in range(attempts):
+                    if cancel_ev.is_set() or self._shutting_down:
+                        raise InterruptedError("任务已取消")
+                    sess = self._next_pro_session_name(job_id, acct)
+                    tag = f"（第 {attempt_idx + 1}/{attempts} 次）" if attempt_idx > 0 else ""
+                    fb_note = f"（备选 {'/'.join(fb_list)}）" if fb_list else ""
+                    self._log(job_id, f"[{acct}] 正在连接 Pro {gpu}{fb_note} 运行时（{sess}）{tag}...")
+
+                    created_ok = False
+                    self._record_pending_pro_session(job_id, acct, sess)
+                    try:
+                        create_res = self.adapter.create_runtime(
+                            account=acct,
+                            session_name=sess,
+                            gpu=gpu,
+                            high_mem=high_mem,
+                            fallback_gpus=fb_list or None,
+                        )
+                        created_ok = True
+                        hw_fb = create_res.get("hardware_fallback") if isinstance(create_res, dict) else None
+                        eff_gpu = str(
+                            (hw_fb.get("to") if isinstance(hw_fb, dict) else None)
+                            or create_res.get("gpu")
+                            or create_res.get("hardware")
+                            or gpu
+                        ).strip().upper()
+                        if isinstance(hw_fb, dict):
+                            self._log(job_id, f"⚠️ [{acct}] {hw_fb.get('from', gpu)} 暂不可用，已自动降级分配为 {eff_gpu}。")
+                        ready_res = self.adapter.exec_code(
+                            account=acct,
+                            session_name=sess,
+                            code=build_gpu_ready_probe_code(self.remote_workdir),
+                            gpu=eff_gpu,
+                            high_mem=high_mem,
+                            auto_create=False,
+                            timeout_sec=45.0,
+                        )
+                        self._record_touched_session(job_id, acct, sess, "pro", gpu=eff_gpu)
+                        if not probe_result_has_gpu(ready_res):
+                            self._release_failed_pro_session(job_id, acct, sess, True)
+                            raise RuntimeError(f"Pro 账号 {acct} 分配到无卡 CPU 运行时，已立即停机止损")
+                        return acct, sess, eff_gpu, hw_fb
+                    except Exception as exc:
+                        last_err = exc
+                        low_e = str(exc).lower()
+                        code_e = str(getattr(exc, "code", "") or "").lower()
+                        is_hard = any(t in low_e or t in code_e for t in ("401", "need_auth", "invalid_hardware", "412", "too_many"))
+                        is_definite_reject = is_hard or any(t in low_e or t in code_e for t in ("quota", "ineligible", "usage limit"))
+                        if (not created_ok) and is_definite_reject:
+                            self._clear_pending_pro_session(job_id, acct, sess)
+                        is_ambig = (not is_hard) and any(t in low_e or t in code_e for t in ("timed out", "timeout", "503", "502", "504", "connection"))
+
+                        if is_ambig:
+                            saw_retryable_capacity = True
+                            for cand_g in [gpu, *fb_list]:
+                                adopted = self._try_adopt_runtime(job_id, acct, cand_g, dead_sessions, session_name=sess)
+                                if adopted is not None:
+                                    self._record_touched_session(job_id, adopted[0], adopted[1], "pro", gpu=cand_g)
+                                    fb_info = {"from": gpu, "to": cand_g} if cand_g != gpu else None
+                                    return adopted[0], adopted[1], cand_g, fb_info
+
+                        if is_failover_error(str(exc), str(getattr(exc, "code", "") or "")) and attempt_idx < len(retry_delays):
+                            wait_s = retry_delays[attempt_idx]
+                            self._log(job_id, f"⏳ Pro 账号 {acct} 遇瞬态波动，{wait_s:.0f}s 后重试...")
+                            if wait_s > 0 and cancel_ev.wait(wait_s):
+                                raise InterruptedError("任务已取消")
+                            continue
+                        if is_failover_error(str(exc), str(getattr(exc, "code", "") or "")):
+                            if not is_hard:
+                                saw_retryable_capacity = True
+                            break
+                        raise
+
+            if wait_deadline > 0 and saw_retryable_capacity and time.monotonic() < wait_deadline:
+                rem = max(1.0, wait_deadline - time.monotonic())
+                sleep_s = min(max(1.0, float(pro_wait_interval_sec)), rem)
+                with self._lock:
+                    j = self._jobs.get(job_id)
+                    if j is not None:
+                        j["state"] = "waiting_gpu"
+                        j["status_text"] = f"Pro {gpu} 暂时无货，低频排卡中（第 {wait_round} 轮 · 0 CCU 消耗 · 可点立即重问）"
+                        self._save_job_locked(j)
+                self._log(job_id, f"⏳ Pro {gpu} 暂缺，{int(sleep_s)}s 后自动重问（等待期间不分配机器，0 CCU 消耗）...")
+                retry_ev = self._retry_events.setdefault(job_id, threading.Event())
+                retry_ev.clear()
+                end_t = time.monotonic() + sleep_s
+                while time.monotonic() < end_t:
+                    if cancel_ev.is_set() or self._shutting_down:
+                        raise InterruptedError("任务已取消")
+                    if retry_ev.wait(timeout=min(0.5, max(0.05, end_t - time.monotonic()))):
+                        retry_ev.clear()
+                        self._log(job_id, "⚡ 收到立即重问指令，立刻重新尝试申请 Pro GPU...")
                         break
-                    raise
+                with self._lock:
+                    j = self._jobs.get(job_id)
+                    if j is not None and j.get("state") == "waiting_gpu":
+                        j["state"] = "running"
+                        self._save_job_locked(j)
+                continue
+            break
 
         raise RuntimeError(f"所有选中 Pro 账号均未能获取可用显卡：{last_err or '池内受限或超时'}")
 
