@@ -402,6 +402,13 @@ class TestVideoEnhanceManager(unittest.TestCase):
             finally:
                 mgr.shutdown()
 
+    def test_start_bootstrap_code_contains_explicit_timeout(self) -> None:
+        from modules.video_enhance.job_manager import _build_start_bootstrap_code
+
+        code = _build_start_bootstrap_code({"VIDEO_MODE": "start"})
+        self.assertIn("timeout=90", code)
+        self.assertIn("TimeoutExpired", code)
+
 
 if __name__ == "__main__":
     unittest.main()

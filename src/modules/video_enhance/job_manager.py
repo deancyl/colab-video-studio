@@ -58,7 +58,10 @@ def _build_start_bootstrap_code(env_vars: Dict[str, str]) -> str:
         "import json, os, subprocess, sys\n"
         f"env = os.environ.copy()\n"
         f"env.update(json.loads({env_lit!r}))\n"
-        f"p = subprocess.run([sys.executable, {script_lit}], env=env, capture_output=True, text=True)\n"
+        "try:\n"
+        f"    p = subprocess.run([sys.executable, {script_lit}], env=env, capture_output=True, text=True, timeout=90)\n"
+        "except subprocess.TimeoutExpired as exc:\n"
+        "    raise RuntimeError('colab_video_enhance start timed out (>90s)') from exc\n"
         "if p.stdout: print(p.stdout, end='')\n"
         "if p.stderr: print(p.stderr, file=sys.stderr, end='')\n"
         "if p.returncode != 0:\n"
@@ -777,6 +780,185 @@ class VideoEnhanceJobManager(RuntimePoolMixin):
         self._log(job_id, f"🎞️ 合成完成：{out_path.name}")
         return merge_res
 
+    def _set_free_account_state(self, job_id: str, acct: str, **kw: Any) -> None:
+        with self._lock:
+            j = self._jobs.get(job_id)
+            if not j:
+                return
+            st = j.setdefault("account_states", {}).setdefault(acct, {"account": acct})
+            st.update(kw)
+            self._save_job_locked(j)
+
+    def _run_free_account_worker(
+        self,
+        *,
+        job_id: str,
+        acct: str,
+        manifests: Sequence[Dict[str, Any]],
+        cancel_ev: threading.Event,
+        ctx: Dict[str, Any],
+    ) -> None:
+        work_cond: threading.Condition = ctx["work_cond"]
+        pending: deque[Tuple[Dict[str, Any], Dict[str, Any]]] = ctx["pending"]
+        max_wait_sec: float = ctx["max_wait_sec"]
+        start_mono: float = ctx["start_mono"]
+        fatal_errors: List[Exception] = ctx["fatal_errors"]
+        fatal_lock: threading.Lock = ctx["fatal_lock"]
+        dead_sessions: set = ctx["dead_sessions"]
+        cooldown_until: Dict[str, float] = ctx["cooldown_until"]
+        auth_fail_counts: Dict[str, int] = ctx["auth_fail_counts"]
+
+        epoch = 0
+        warm_sess: Optional[str] = None
+        sess_base = f"{self.session_prefix}-free-{job_id[-6:]}"
+        try:
+            while not self._shutting_down and not cancel_ev.is_set():
+                with work_cond:
+                    while not pending and ctx["in_flight"] > 0 and not self._shutting_down and not cancel_ev.is_set():
+                        work_cond.wait(timeout=0.2)
+                    if self._shutting_down or cancel_ev.is_set() or not pending:
+                        break
+                    m_entry, chunk = pending.popleft()
+                    ctx["in_flight"] += 1
+
+                requeued = False
+                try:
+                    cd = cooldown_until.get(acct, 0.0)
+                    now_m = time.monotonic()
+                    if cd > now_m:
+                        rem = cd - now_m
+                        if max_wait_sec > 0 and (now_m - start_mono) + rem >= max_wait_sec:
+                            raise TimeoutError(f"账号 {acct} 冷却等待超过上限")
+                        self._set_free_account_state(job_id, acct, state="cooldown", status=f"冷却避让 {int(rem)}s")
+                        with work_cond:
+                            pending.appendleft((m_entry, chunk))
+                            ctx["in_flight"] -= 1
+                            requeued = True
+                            work_cond.notify_all()
+                        if cancel_ev.wait(min(rem, 5.0)):
+                            break
+                        continue
+
+                    if not warm_sess:
+                        self._set_free_account_state(job_id, acct, state="acquiring", status="正在申请 Free T4...")
+                        _, warm_sess = self.acquire_account_free_t4(
+                            job_id,
+                            acct,
+                            sess_base,
+                            cancel_ev,
+                            attempt_epoch=epoch,
+                            dead_sessions=dead_sessions,
+                        )
+                        epoch += 1
+
+                    self._set_free_account_state(job_id, acct, state="running", status=f"执行 {chunk['chunk_id']}")
+                    chunk["status"] = "running"
+                    chunk["account"] = acct
+                    chunk["gpu"] = "T4"
+                    self._refresh_chunks_snapshot(job_id, manifests)
+
+                    self._execute_chunk_on_session(
+                        job_id=job_id,
+                        item_idx=m_entry["item_idx"],
+                        manifest_entry=m_entry,
+                        chunk=chunk,
+                        manifests=manifests,
+                        acct=acct,
+                        sess=warm_sess,
+                        gpu="T4",
+                        mode="free",
+                        cancel_ev=cancel_ev,
+                    )
+                    with work_cond:
+                        ctx["in_flight"] -= 1
+                        requeued = True
+                        work_cond.notify_all()
+                    with self._lock:
+                        j = self._jobs.get(job_id)
+                        if j:
+                            st = j.setdefault("account_states", {}).setdefault(acct, {"account": acct})
+                            st["chunks_done"] = int(st.get("chunks_done") or 0) + 1
+                            st["state"] = "idle"
+                            st["status"] = "已复用 T4，领取下一分片..."
+                            self._save_job_locked(j)
+                except InterruptedError:
+                    if not requeued:
+                        chunk["status"] = "pending"
+                        with work_cond:
+                            pending.appendleft((m_entry, chunk))
+                            ctx["in_flight"] -= 1
+                            work_cond.notify_all()
+                    break
+                except Exception as exc:
+                    if not requeued:
+                        chunk["status"] = "pending"
+                        chunk["error"] = str(exc)[:180]
+                        with work_cond:
+                            pending.append((m_entry, chunk))
+                            ctx["in_flight"] -= 1
+                            work_cond.notify_all()
+                        self._refresh_chunks_snapshot(job_id, manifests)
+
+                    msg_s = str(exc)
+                    code_s = str(getattr(exc, "code", "") or "")
+                    kind = classify_acquire_error(msg_s, code_s)
+
+                    if kind == "auth":
+                        auth_fail_counts[acct] = auth_fail_counts.get(acct, 0) + 1
+                        if auth_fail_counts[acct] >= 2:
+                            self._set_free_account_state(job_id, acct, state="auth_error", status="Google 授权失效（已复检确认，交由其他号接力）")
+                            self._log(job_id, f"⚠️ [{acct}] 连续 2 次授权失效，已将 {chunk['chunk_id']} 退回队列交由池内其他账号接力。")
+                            break
+                        cooldown_until[acct] = time.monotonic() + 8.0
+                        self._set_free_account_state(job_id, acct, state="cooldown", status="授权波动，8s 后复检一次...")
+                        self._log(job_id, f"⚠️ [{acct}] 首次遇授权波动，8s 后自动复检一次以防误踢。")
+                        continue
+
+                    auth_fail_counts[acct] = 0
+                    if is_non_retryable_remote_error(msg_s, code_s):
+                        with fatal_lock:
+                            fatal_errors.append(exc)
+                        self._set_free_account_state(job_id, acct, state="failed", status=f"停止: {msg_s[:60]}")
+                        break
+
+                    if warm_sess:
+                        dead_sessions.add((acct, warm_sess))
+                        with self._upload_cache_lock:
+                            self._uploaded_engine_cache.pop((acct, warm_sess), None)
+                        with contextlib.suppress(Exception):
+                            self.adapter.stop_runtime(account=acct, session_name=warm_sess)
+                        warm_sess = None
+                    epoch += 1
+
+                    delay_s = (
+                        self.t4_forbidden_cooldown_sec
+                        if kind == "forbidden_transient"
+                        else (
+                            self.t4_too_many_cooldown_sec
+                            if kind == "too_many"
+                            else (
+                                self.t4_quota_cooldown_sec
+                                if kind == "quota"
+                                else min(25.0, self.t4_retry_schedule_sec[min(epoch - 1, len(self.t4_retry_schedule_sec) - 1)])
+                            )
+                        )
+                    )
+                    if max_wait_sec > 0 and (time.monotonic() - start_mono) + delay_s >= max_wait_sec:
+                        self._set_free_account_state(job_id, acct, state="timeout", status=f"已超时: {msg_s[:50]}")
+                        break
+                    cooldown_until[acct] = time.monotonic() + delay_s
+                    self._set_free_account_state(job_id, acct, state="cooldown", status=f"异常退回重试 ({int(delay_s)}s): {msg_s[:40]}")
+                    self._log(job_id, f"♻️ [{acct}] {chunk['chunk_id']} 遇波动退回队列重派（{msg_s[:90]}）")
+        finally:
+            if warm_sess:
+                with self._upload_cache_lock:
+                    self._uploaded_engine_cache.pop((acct, warm_sess), None)
+                with contextlib.suppress(Exception):
+                    self.adapter.stop_runtime(account=acct, session_name=warm_sess)
+                warm_sess = None
+            with work_cond:
+                work_cond.notify_all()
+
     def _run_free_work_stealing(
         self,
         *,
@@ -786,7 +968,6 @@ class VideoEnhanceJobManager(RuntimePoolMixin):
     ) -> None:
         job = self.get_job(job_id) or {}
         accounts = self._ordered_accounts(job)
-        work_cond = threading.Condition()
         pending: deque[Tuple[Dict[str, Any], Dict[str, Any]]] = deque()
         for m_entry in manifests:
             for ch in (m_entry["manifest"].get("chunks") or []):
@@ -797,190 +978,40 @@ class VideoEnhanceJobManager(RuntimePoolMixin):
         if not pending:
             return
 
-        in_flight = 0
         policy_key = str(job.get("wait_policy") or "balanced_15m")
-        max_wait_sec = float((WAIT_POLICY_MAP.get(policy_key) or WAIT_POLICY_MAP["balanced_15m"])["max_wait_sec"])
-        start_mono = time.monotonic()
-        fatal_errors: List[Exception] = []
-        fatal_lock = threading.Lock()
-        dead_sessions: set = set()
-        cooldown_until: Dict[str, float] = {}
-        auth_fail_counts: Dict[str, int] = {}
-
-        def _set_acc_state(acct: str, **kw: Any) -> None:
-            with self._lock:
-                j = self._jobs.get(job_id)
-                if not j:
-                    return
-                st = j.setdefault("account_states", {}).setdefault(acct, {"account": acct})
-                st.update(kw)
-                self._save_job_locked(j)
-
-        def _acct_worker(acct: str) -> None:
-            nonlocal in_flight
-            epoch = 0
-            warm_sess: Optional[str] = None
-            sess_base = f"{self.session_prefix}-free-{job_id[-6:]}"
-            try:
-                while not self._shutting_down and not cancel_ev.is_set():
-                    with work_cond:
-                        while not pending and in_flight > 0 and not self._shutting_down and not cancel_ev.is_set():
-                            work_cond.wait(timeout=0.2)
-                        if self._shutting_down or cancel_ev.is_set():
-                            break
-                        if not pending:
-                            break
-                        m_entry, chunk = pending.popleft()
-                        in_flight += 1
-
-                    requeued = False
-                    try:
-                        cd = cooldown_until.get(acct, 0.0)
-                        now_m = time.monotonic()
-                        if cd > now_m:
-                            rem = cd - now_m
-                            if max_wait_sec > 0 and (now_m - start_mono) + rem >= max_wait_sec:
-                                raise TimeoutError(f"账号 {acct} 冷却等待超过上限")
-                            _set_acc_state(acct, state="cooldown", status=f"冷却避让 {int(rem)}s")
-                            with work_cond:
-                                pending.appendleft((m_entry, chunk))
-                                in_flight -= 1
-                                requeued = True
-                                work_cond.notify_all()
-                            if cancel_ev.wait(min(rem, 5.0)):
-                                break
-                            continue
-
-                        if not warm_sess:
-                            _set_acc_state(acct, state="acquiring", status="正在申请 Free T4...")
-                            _, warm_sess = self.acquire_account_free_t4(
-                                job_id,
-                                acct,
-                                sess_base,
-                                cancel_ev,
-                                attempt_epoch=epoch,
-                                dead_sessions=dead_sessions,
-                            )
-                            epoch += 1
-
-                        _set_acc_state(acct, state="running", status=f"执行 {chunk['chunk_id']}")
-                        chunk["status"] = "running"
-                        chunk["account"] = acct
-                        chunk["gpu"] = "T4"
-                        self._refresh_chunks_snapshot(job_id, manifests)
-
-                        self._execute_chunk_on_session(
-                            job_id=job_id,
-                            item_idx=m_entry["item_idx"],
-                            manifest_entry=m_entry,
-                            chunk=chunk,
-                            manifests=manifests,
-                            acct=acct,
-                            sess=warm_sess,
-                            gpu="T4",
-                            mode="free",
-                            cancel_ev=cancel_ev,
-                        )
-                        with work_cond:
-                            in_flight -= 1
-                            requeued = True
-                            work_cond.notify_all()
-                        with self._lock:
-                            j = self._jobs.get(job_id)
-                            if j:
-                                st = j.setdefault("account_states", {}).setdefault(acct, {"account": acct})
-                                st["chunks_done"] = int(st.get("chunks_done") or 0) + 1
-                                st["state"] = "idle"
-                                st["status"] = "已复用 T4，领取下一分片..."
-                                self._save_job_locked(j)
-                    except InterruptedError:
-                        if not requeued:
-                            chunk["status"] = "pending"
-                            with work_cond:
-                                pending.appendleft((m_entry, chunk))
-                                in_flight -= 1
-                                work_cond.notify_all()
-                        break
-                    except Exception as exc:
-                        if not requeued:
-                            chunk["status"] = "pending"
-                            chunk["error"] = str(exc)[:180]
-                            with work_cond:
-                                pending.append((m_entry, chunk))
-                                in_flight -= 1
-                                work_cond.notify_all()
-                            self._refresh_chunks_snapshot(job_id, manifests)
-
-                        msg_s = str(exc)
-                        code_s = str(getattr(exc, "code", "") or "")
-                        kind = classify_acquire_error(msg_s, code_s)
-
-                        if kind == "auth":
-                            auth_fail_counts[acct] = auth_fail_counts.get(acct, 0) + 1
-                            if auth_fail_counts[acct] >= 2:
-                                _set_acc_state(acct, state="auth_error", status="Google 授权失效（已复检确认，交由其他号接力）")
-                                self._log(job_id, f"⚠️ [{acct}] 连续 2 次授权失效，已将 {chunk['chunk_id']} 退回队列交由池内其他账号接力。")
-                                break
-                            cooldown_until[acct] = time.monotonic() + 8.0
-                            _set_acc_state(acct, state="cooldown", status="授权波动，8s 后复检一次...")
-                            self._log(job_id, f"⚠️ [{acct}] 首次遇授权波动，8s 后自动复检一次以防误踢。")
-                            continue
-
-                        auth_fail_counts[acct] = 0
-                        if is_non_retryable_remote_error(msg_s, code_s):
-                            with fatal_lock:
-                                fatal_errors.append(exc)
-                            _set_acc_state(acct, state="failed", status=f"停止: {msg_s[:60]}")
-                            break
-
-                        if warm_sess:
-                            dead_sessions.add((acct, warm_sess))
-                            with self._upload_cache_lock:
-                                self._uploaded_engine_cache.pop((acct, warm_sess), None)
-                            with contextlib.suppress(Exception):
-                                self.adapter.stop_runtime(account=acct, session_name=warm_sess)
-                            warm_sess = None
-                        epoch += 1
-
-                        delay_s = (
-                            self.t4_forbidden_cooldown_sec
-                            if kind == "forbidden_transient"
-                            else (
-                                self.t4_too_many_cooldown_sec
-                                if kind == "too_many"
-                                else (
-                                    self.t4_quota_cooldown_sec
-                                    if kind == "quota"
-                                    else min(25.0, self.t4_retry_schedule_sec[min(epoch - 1, len(self.t4_retry_schedule_sec) - 1)])
-                                )
-                            )
-                        )
-                        if max_wait_sec > 0 and (time.monotonic() - start_mono) + delay_s >= max_wait_sec:
-                            _set_acc_state(acct, state="timeout", status=f"已超时: {msg_s[:50]}")
-                            break
-                        cooldown_until[acct] = time.monotonic() + delay_s
-                        _set_acc_state(acct, state="cooldown", status=f"异常退回重试 ({int(delay_s)}s): {msg_s[:40]}")
-                        self._log(job_id, f"♻️ [{acct}] {chunk['chunk_id']} 遇波动退回队列重派（{msg_s[:90]}）")
-            finally:
-                if warm_sess:
-                    with self._upload_cache_lock:
-                        self._uploaded_engine_cache.pop((acct, warm_sess), None)
-                    with contextlib.suppress(Exception):
-                        self.adapter.stop_runtime(account=acct, session_name=warm_sess)
-                    warm_sess = None
-                with work_cond:
-                    work_cond.notify_all()
+        ctx: Dict[str, Any] = {
+            "work_cond": threading.Condition(),
+            "pending": pending,
+            "in_flight": 0,
+            "max_wait_sec": float((WAIT_POLICY_MAP.get(policy_key) or WAIT_POLICY_MAP["balanced_15m"])["max_wait_sec"]),
+            "start_mono": time.monotonic(),
+            "fatal_errors": [],
+            "fatal_lock": threading.Lock(),
+            "dead_sessions": set(),
+            "cooldown_until": {},
+            "auth_fail_counts": {},
+        }
 
         with ThreadPoolExecutor(max_workers=max(1, min(4, len(accounts)))) as pool:
-            futs = [pool.submit(_acct_worker, a) for a in accounts]
+            futs = [
+                pool.submit(
+                    self._run_free_account_worker,
+                    job_id=job_id,
+                    acct=a,
+                    manifests=manifests,
+                    cancel_ev=cancel_ev,
+                    ctx=ctx,
+                )
+                for a in accounts
+            ]
             for f in futs:
                 with contextlib.suppress(Exception):
                     f.result()
 
         if cancel_ev.is_set() or self._shutting_down:
             raise InterruptedError("任务已取消")
-        if fatal_errors:
-            raise fatal_errors[0]
+        if ctx["fatal_errors"]:
+            raise ctx["fatal_errors"][0]
         unfinished = [
             ch["chunk_id"]
             for m_entry in manifests

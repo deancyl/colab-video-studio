@@ -1,5 +1,10 @@
 # Colab Video Studio — 迭代日志 (ITERATION_LOG)
 
+## 2026-12-24 · v1.2.2 全仓只读自查全量加固与空间治理
+- P0：为远端 `VIDEO_MODE=start` 启动脚本补齐 `subprocess.run(..., timeout=90)` 与超时显式报错；消除 `runtime_pool.py` Pro CCU 预检与 `main.py` 托盘释放 GPU 路径的静默 `except Exception: pass`。
+- P1：`scripts/sync-colab-core.ps1` 与 `templates/colab-studio-core/` 正式纳管 `colab_mcp_client.py`（7/7 `MATCH`）；`desktop_shell.py` 启动 Edge/Chrome 追加 `--disable-component-update` 防缓存膨胀；新增白名单缓存清理脚本 `scripts/clean_browser_cache.ps1`（默认 `-DryRun`，硬保护登录态，实测可安全释放 ~589 MB）并纳入便携包。
+- P2：完成 `desktop_shell.py`、`router.py`、`job_manager.py` 超长函数零契约变更拆解；新增 4 项红灯先行 TDD 单测，全量 **25/25 OK**。
+
 ## 2026-12-18 · v1.2.1 `/ponytail-audit` 全量 16 项缺陷与体验闭环修复
 - TDD 红灯先行补齐 4 项关键回归测试，修复托盘释卡后 `_shutting_down` 永久锁死、Free T4 探针 `suppress` 吞异常、官方 MCP 下载异常缺 `contextlib`、`min_ccu_guard=0` 被覆写、托盘退出未关常驻 worker、断点横幅「暂不处理」2.5s 复活、`/api/health` 高频扫盘、按钮静默失败、`pro_wait_queue` 未持久化、`logs/stdio.log` 失效、`data/staging/` 清理及 `install.ps1`/`run.ps1` CLI 升级至 `>=0.8.1`。
 - 全量单元测试 **21/21 OK**，`compileall` 与 `node --check` 全部通过，并同步刷新 `templates/colab-studio-core/`（6/6 `MATCH`）。

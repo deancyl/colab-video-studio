@@ -408,6 +408,35 @@ class TestCoreBridgeAndPool(unittest.TestCase):
                 client.download_file({"url": "https://example.invalid", "token": "t"}, "a.mp4", dst)
             self.assertEqual(list(Path(td).glob("*.part")), [])
 
+    def test_pro_ccu_probe_exception_logs_warning(self) -> None:
+        class _ProbeBoomAdapter(_FakeAdapter):
+            def probe_account_eligibility(self, account: str, *, gpu: str = "T4") -> Dict[str, Any]:
+                raise RuntimeError("simulated ccu probe outage")
+
+        with tempfile.TemporaryDirectory() as td:
+            adapter = _ProbeBoomAdapter()
+            pool = _DummyPool(adapter, Path(td))
+            jid = "ve_20261224_probe01"
+            (Path(td) / jid).mkdir(parents=True, exist_ok=True)
+            pool._jobs[jid] = {
+                "job_id": jid,
+                "mode": "pro",
+                "gpu": "L4",
+                "high_mem": False,
+                "accounts": ["pro_a"],
+                "state": "running",
+                "logs": [],
+            }
+            acct, sess, gpu, _ = pool.acquire_pro_session(
+                jid,
+                threading.Event(),
+                min_ccu_guard=15.0,
+            )
+            self.assertEqual(acct, "pro_a")
+            self.assertEqual(gpu, "L4")
+            logs_joined = "\n".join(str(x) for x in pool._jobs[jid].get("logs", []))
+            self.assertIn("余额预检异常", logs_joined)
+
 
 if __name__ == "__main__":
     unittest.main()

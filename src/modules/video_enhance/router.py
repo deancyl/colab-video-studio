@@ -117,6 +117,80 @@ def _conflict_response(exc: AccountConflictError) -> JSONResponse:
     )
 
 
+def _expand_and_probe_paths(
+    engine: EngineBridge,
+    staging_root: Path,
+    paths: Sequence[Path],
+    *,
+    tasks_spec: str,
+    requested_scene: str,
+    scale: int,
+    quality: str,
+    vfi_mult: int,
+    target_fps: Optional[float],
+) -> List[Dict[str, Any]]:
+    results: List[Dict[str, Any]] = []
+    expanded: List[Path] = []
+    for p in paths:
+        rp = Path(p).resolve()
+        if not rp.is_file():
+            continue
+        if rp.suffix.lower() == ".zip":
+            ext_dir = staging_root / f"zip_{uuid.uuid4().hex[:8]}"
+            expanded.extend(engine.extract_zip_safely(rp, ext_dir))
+        else:
+            expanded.append(rp)
+
+    for vid in expanded:
+        info = engine.probe_and_classify(
+            vid,
+            tasks_spec=tasks_spec,
+            requested_scene=requested_scene,
+            scale=scale,
+            quality=quality,
+            vfi_mult=vfi_mult,
+            target_fps=target_fps,
+        )
+        results.append({
+            "filename": vid.name,
+            "path": str(vid),
+            "media": info["media"],
+            "scene": info["scene"],
+            "models": info["models"],
+            "tasks": info["tasks"],
+            "recommended_transfer_mode": info["recommended_transfer_mode"],
+        })
+    return results
+
+
+def _cleanup_stale_staging_dirs(job_mgr: VideoEnhanceJobManager, staging_root: Path, max_age_sec: float = 86400.0) -> int:
+    referenced: set[Path] = set()
+    for j in job_mgr.list_jobs(limit=500):
+        for it in (j.get("items") or []):
+            sp = str(it.get("source_path") or "").strip()
+            if sp:
+                with contextlib.suppress(Exception):
+                    referenced.add(Path(sp).resolve())
+    cutoff = time.time() - max_age_sec
+    removed = 0
+    if not staging_root.is_dir():
+        return 0
+    for entry in list(staging_root.iterdir()):
+        if not entry.is_dir():
+            continue
+        with contextlib.suppress(OSError):
+            if entry.stat().st_mtime > cutoff:
+                continue
+            res_dir = entry.resolve()
+            if not res_dir.is_relative_to(staging_root):
+                continue
+            if any(ref.is_relative_to(res_dir) for ref in referenced):
+                continue
+            shutil.rmtree(res_dir, ignore_errors=True)
+            removed += 1
+    return removed
+
+
 def create_video_enhance_router(
     *,
     job_mgr: VideoEnhanceJobManager,
@@ -140,38 +214,17 @@ def create_video_enhance_router(
         vfi_mult: int,
         target_fps: Optional[float],
     ) -> List[Dict[str, Any]]:
-        results: List[Dict[str, Any]] = []
-        expanded: List[Path] = []
-        for p in paths:
-            rp = Path(p).resolve()
-            if not rp.is_file():
-                continue
-            if rp.suffix.lower() == ".zip":
-                ext_dir = staging_root / f"zip_{uuid.uuid4().hex[:8]}"
-                expanded.extend(engine.extract_zip_safely(rp, ext_dir))
-            else:
-                expanded.append(rp)
-
-        for vid in expanded:
-            info = engine.probe_and_classify(
-                vid,
-                tasks_spec=tasks_spec,
-                requested_scene=requested_scene,
-                scale=scale,
-                quality=quality,
-                vfi_mult=vfi_mult,
-                target_fps=target_fps,
-            )
-            results.append({
-                "filename": vid.name,
-                "path": str(vid),
-                "media": info["media"],
-                "scene": info["scene"],
-                "models": info["models"],
-                "tasks": info["tasks"],
-                "recommended_transfer_mode": info["recommended_transfer_mode"],
-            })
-        return results
+        return _expand_and_probe_paths(
+            engine,
+            staging_root,
+            paths,
+            tasks_spec=tasks_spec,
+            requested_scene=requested_scene,
+            scale=scale,
+            quality=quality,
+            vfi_mult=vfi_mult,
+            target_fps=target_fps,
+        )
 
     @router.get("/api/video-enhance/catalog")
     def api_ve_catalog():
@@ -432,38 +485,11 @@ def create_video_enhance_router(
     def api_retry_now(job_id: str):
         return {"ok": job_mgr.trigger_retry_now(job_id)}
 
-    def _cleanup_stale_staging(max_age_sec: float = 86400.0) -> int:
-        referenced: set[Path] = set()
-        for j in job_mgr.list_jobs(limit=500):
-            for it in (j.get("items") or []):
-                sp = str(it.get("source_path") or "").strip()
-                if sp:
-                    with contextlib.suppress(Exception):
-                        referenced.add(Path(sp).resolve())
-        cutoff = time.time() - max_age_sec
-        removed = 0
-        if not staging_root.is_dir():
-            return 0
-        for entry in list(staging_root.iterdir()):
-            if not entry.is_dir():
-                continue
-            with contextlib.suppress(OSError):
-                if entry.stat().st_mtime > cutoff:
-                    continue
-                res_dir = entry.resolve()
-                if not res_dir.is_relative_to(staging_root):
-                    continue
-                if any(ref.is_relative_to(res_dir) for ref in referenced):
-                    continue
-                shutil.rmtree(res_dir, ignore_errors=True)
-                removed += 1
-        return removed
-
     @router.post("/api/jobs/cleanup")
     def api_cleanup_jobs(payload: Optional[Dict[str, Any]] = None):
         scope = str((payload or {}).get("scope") or "failed")
         res = job_mgr.cleanup_jobs(scope=scope)
-        staging_deleted = _cleanup_stale_staging()
+        staging_deleted = _cleanup_stale_staging_dirs(job_mgr, staging_root)
         return {"ok": True, **res, "staging_deleted": staging_deleted}
 
     @router.get("/api/jobs/{job_id}/files/{kind}/{filename}")

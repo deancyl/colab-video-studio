@@ -215,6 +215,107 @@ class TestGuiAppAndReleaseAudit(unittest.TestCase):
                         for pat in pii_patterns:
                             self.assertIsNone(pat.search(txt), f"PII leak {pat.pattern} matched inside {n}")
 
+    def test_launch_edge_app_passes_disable_component_update(self) -> None:
+        from unittest import mock
+        from core import desktop_shell
+
+        captured_cmds: List[List[str]] = []
+
+        class _FakeProc:
+            def poll(self):
+                return None
+
+        def _fake_popen(cmd, **kwargs):
+            captured_cmds.append(list(cmd))
+            return _FakeProc()
+
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td)
+            with (
+                mock.patch.object(desktop_shell, "focus_existing_gui_window", return_value=False),
+                mock.patch.object(
+                    desktop_shell,
+                    "_find_chromium_browsers",
+                    return_value=[("edge", r"C:\Fake\msedge.exe", str(data_dir / "edge-profile"))],
+                ),
+                mock.patch.object(desktop_shell.subprocess, "Popen", side_effect=_fake_popen),
+                mock.patch.object(desktop_shell.time, "sleep", return_value=None),
+            ):
+                ok = desktop_shell.launch_edge_app(
+                    "http://127.0.0.1:8788",
+                    app_title="Test App",
+                    data_dir=data_dir,
+                    log_fn=lambda _m: None,
+                )
+            self.assertTrue(ok)
+            self.assertEqual(len(captured_cmds), 1)
+            self.assertIn("--disable-component-update", captured_cmds[0])
+
+    def test_clean_browser_cache_script_preserves_login_files(self) -> None:
+        script_path = TOOL_ROOT / "scripts" / "clean_browser_cache.ps1"
+        self.assertTrue(script_path.is_file(), "clean_browser_cache.ps1 must exist")
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td)
+            ep = data_dir / "edge-profile"
+            cache_dir = ep / "component_crx_cache"
+            ort_dir = ep / "ProvenanceData" / "1.0"
+            def_cache = ep / "Default" / "Cache"
+            cookies = ep / "Default" / "Network" / "Cookies"
+            prefs = ep / "Default" / "Preferences"
+            for d in (cache_dir, ort_dir, def_cache, cookies.parent):
+                d.mkdir(parents=True, exist_ok=True)
+            (cache_dir / "dummy.crx").write_bytes(b"x" * 1024)
+            (ort_dir / "model.ort").write_bytes(b"y" * 2048)
+            (def_cache / "f_0001").write_bytes(b"z" * 512)
+            cookies.write_bytes(b"SQLITE_COOKIE_KEEP")
+            prefs.write_text('{"keep": true}', encoding="utf-8")
+
+            # 1) DryRun must not delete anything
+            p_dry = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(script_path),
+                    "-DataDir",
+                    str(data_dir),
+                    "-DryRun",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=True,
+            )
+            self.assertTrue(cache_dir.exists(), p_dry.stdout)
+            self.assertTrue(cookies.is_file())
+
+            # 2) Apply deletes cache dirs but keeps login/cookie files intact
+            p_apply = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(script_path),
+                    "-DataDir",
+                    str(data_dir),
+                    "-Apply",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=True,
+            )
+            self.assertFalse(cache_dir.exists(), p_apply.stdout)
+            self.assertFalse(ort_dir.exists(), p_apply.stdout)
+            self.assertFalse(def_cache.exists(), p_apply.stdout)
+            self.assertTrue(cookies.is_file(), "Cookies must NEVER be deleted")
+            self.assertEqual(cookies.read_bytes(), b"SQLITE_COOKIE_KEEP")
+            self.assertTrue(prefs.is_file(), "Preferences must NEVER be deleted")
+
 
 if __name__ == "__main__":
     unittest.main()

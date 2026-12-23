@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import threading
 import uuid
 import webbrowser
@@ -139,8 +138,8 @@ class ResilientAuthorizedSession(AuthorizedSession):
             if old is not None:
                 try:
                     old.close()
-                except Exception:
-                    pass
+                except Exception as close_exc:
+                    logging.getLogger(__name__).debug("Adapter pool close skipped: %s", close_exc)
             self.mount(prefix, HTTPAdapter())
 
     def request(self, method: str, url: str, *args: Any, **kwargs: Any) -> requests.Response:

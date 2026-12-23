@@ -14,16 +14,14 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
-import math
 import os
 import shutil
 import statistics
 import subprocess
-import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 CANONICAL_TASKS: Tuple[str, ...] = ("denoise", "sr", "vfi")
 TASK_ALIASES: Dict[str, str] = {
@@ -246,7 +244,7 @@ def probe_video(video_path: str | Path, ffprobe_bin: Optional[str] = None) -> Di
         "-show_streams",
         str(src),
     ]
-    proc = subprocess.run(cmd, capture_output=True)
+    proc = subprocess.run(cmd, capture_output=True, timeout=60)
     if proc.returncode != 0:
         err = _safe_decode(proc.stderr).strip()
         raise RuntimeError(f"ffprobe failed for {src}: {err}")
@@ -460,7 +458,7 @@ def classify_scene(
             "rgb24",
             "-",
         ]
-        proc = subprocess.run(cmd, capture_output=True)
+        proc = subprocess.run(cmd, capture_output=True, timeout=60)
         if proc.returncode == 0 and len(proc.stdout) >= frame_bytes:
             m = _analyze_rgb24_frame(proc.stdout[:frame_bytes], sample_w, sample_h)
             if m:
@@ -677,7 +675,7 @@ def _extract_audio_mka(ffmpeg_bin: str, src: Path, audio_out: Path) -> bool:
         "copy",
         str(audio_out),
     ]
-    proc = subprocess.run(cmd, capture_output=True)
+    proc = subprocess.run(cmd, capture_output=True, timeout=300)
     if proc.returncode != 0 or not audio_out.is_file() or audio_out.stat().st_size == 0:
         with contextlib.suppress(OSError):
             if audio_out.exists():
@@ -803,7 +801,7 @@ def split_video(
             "1",
             seg_pattern,
         ]
-        proc = subprocess.run(cmd, capture_output=True)
+        proc = subprocess.run(cmd, capture_output=True, timeout=900)
         if proc.returncode != 0:
             raise RuntimeError(f"ffmpeg chunk split failed:\n{_safe_decode(proc.stderr)}")
 
@@ -1128,7 +1126,7 @@ def merge_video(
                 "+faststart",
                 str(tmp_out),
             ]
-            proc = subprocess.run(cmd_copy, capture_output=True)
+            proc = subprocess.run(cmd_copy, capture_output=True, timeout=900)
             if proc.returncode == 0:
                 audio_mode = "copy"
             else:
@@ -1156,7 +1154,7 @@ def merge_video(
                     "+faststart",
                     str(tmp_out),
                 ]
-                proc2 = subprocess.run(cmd_aac, capture_output=True)
+                proc2 = subprocess.run(cmd_aac, capture_output=True, timeout=900)
                 if proc2.returncode != 0:
                     raise RuntimeError(f"ffmpeg audio mux failed:\n{_safe_decode(proc2.stderr)}")
                 audio_mode = "aac_192k"
@@ -1187,7 +1185,7 @@ def merge_video(
                 "+faststart",
                 str(tmp_out),
             ]
-            proc = subprocess.run(cmd_copy, capture_output=True)
+            proc = subprocess.run(cmd_copy, capture_output=True, timeout=900)
             if proc.returncode == 0:
                 audio_mode = "copy"
             else:
@@ -1219,7 +1217,7 @@ def merge_video(
                     "+faststart",
                     str(tmp_out),
                 ]
-                proc2 = subprocess.run(cmd_aac, capture_output=True)
+                proc2 = subprocess.run(cmd_aac, capture_output=True, timeout=900)
                 if proc2.returncode != 0:
                     raise RuntimeError(f"ffmpeg concat+mux failed:\n{_safe_decode(proc2.stderr)}")
                 audio_mode = "aac_192k"
@@ -1242,7 +1240,7 @@ def merge_video(
                 "+faststart",
                 str(tmp_out),
             ]
-            proc = subprocess.run(cmd_concat, capture_output=True)
+            proc = subprocess.run(cmd_concat, capture_output=True, timeout=900)
             if proc.returncode != 0:
                 raise RuntimeError(f"ffmpeg concat failed:\n{_safe_decode(proc.stderr)}")
 

@@ -1,7 +1,7 @@
 ﻿{
   "name": "colab-video-gui",
   "title": "Colab Video Studio",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "port": 18785,
   "colab_bridge_dir": "",
   "default_session_name": "ve-studio-task",

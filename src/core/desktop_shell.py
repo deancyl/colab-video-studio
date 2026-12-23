@@ -135,61 +135,21 @@ def load_shell_config(config_file: Path, data_dir: Path, defaults: Dict[str, Any
     return cfg
 
 
-def create_shell_app(
-    shell_cfg: AppShellConfig,
+def _register_health_and_account_routes(
+    api: FastAPI,
     *,
+    shell_cfg: AppShellConfig,
     src_dir: Path,
-    base_dir: Path,
-    data_dir: Path,
-    config_file: Path,
-    static_dir: Path,
     adapter: Any,
     job_mgr: Any,
     cfg: Dict[str, Any],
+    cfg_lock: threading.Lock,
     runtime_state: Dict[str, Any],
     startup_build_id: str,
-    on_open_gui: Optional[Callable[[str], Any]] = None,
-    on_cleanup_runtime: Optional[Callable[[], Any]] = None,
-) -> FastAPI:
-    """Create FastAPI app with common health, accounts, runtime control, and Win32 system endpoints."""
-    api = FastAPI(title=shell_cfg.app_title, version="1.0.0")
-    api.state.adapter = adapter
-    api.state.job_mgr = job_mgr
-    api.state.config = cfg
-    cfg_lock = threading.Lock()
+    persist_local_overrides: Callable[[Dict[str, Any]], Dict[str, Any]],
+) -> None:
     health_cache_lock = threading.Lock()
     health_cache: Dict[str, Any] = {"ts": 0.0, "ffmpeg": None, "cli_info": None}
-
-    if static_dir.is_dir():
-        api.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
-
-    @api.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse, include_in_schema=False)
-    def index_page():
-        index_file = static_dir / "index.html"
-        if not index_file.is_file():
-            raise HTTPException(status_code=500, detail="Frontend index.html missing")
-        return HTMLResponse(
-            index_file.read_text(encoding="utf-8"),
-            headers={"Cache-Control": "no-store, max-age=0"},
-        )
-
-    def _is_loopback(request: Optional[Request]) -> bool:
-        host = str(request.client.host or "").strip().lower() if (request is not None and request.client is not None) else ""
-        return host in {"127.0.0.1", "::1", "localhost", "testclient"}
-
-    def _persist_local_overrides(updates: Dict[str, Any]) -> Dict[str, Any]:
-        with cfg_lock:
-            for k, v in updates.items():
-                if k in shell_cfg.local_override_keys:
-                    cfg[k] = v
-            local_path = data_dir / "local_config.json"
-            existing = safe_read_json(local_path)
-            payload = dict(existing) if isinstance(existing, dict) else {}
-            for k in shell_cfg.local_override_keys:
-                if k in cfg:
-                    payload[k] = cfg[k]
-            atomic_write_json(local_path, payload)
-            return {k: cfg.get(k) for k in shell_cfg.local_override_keys if k in cfg}
 
     @api.get("/api/health")
     def api_health():
@@ -243,7 +203,7 @@ def create_shell_app(
     def api_update_config(payload: Dict[str, Any]):
         if not isinstance(payload, dict):
             raise HTTPException(status_code=400, detail="配置载荷必须为 JSON 对象")
-        saved = _persist_local_overrides(payload)
+        saved = persist_local_overrides(payload)
         return {"ok": True, "saved": saved}
 
     @api.get("/api/accounts")
@@ -340,6 +300,19 @@ def create_shell_app(
         except BridgeAdapterError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+
+def _register_runtime_and_system_routes(
+    api: FastAPI,
+    *,
+    shell_cfg: AppShellConfig,
+    data_dir: Path,
+    adapter: Any,
+    job_mgr: Any,
+    runtime_state: Dict[str, Any],
+    is_loopback: Callable[[Optional[Request]], bool],
+    on_open_gui: Optional[Callable[[str], Any]] = None,
+    on_cleanup_runtime: Optional[Callable[[], Any]] = None,
+) -> None:
     @api.post("/api/runtimes/stop")
     def api_stop_runtime(payload: Dict[str, Any]):
         account = str(payload.get("account") or "").strip()
@@ -422,7 +395,7 @@ def create_shell_app(
 
     @api.post("/api/system/shutdown")
     def api_shutdown(request: Request):
-        if not _is_loopback(request):
+        if not is_loopback(request):
             raise HTTPException(status_code=403, detail="仅允许本机回环关闭服务。")
         stop_ev = runtime_state.get("stop_event")
         if isinstance(stop_ev, threading.Event):
@@ -435,6 +408,85 @@ def create_shell_app(
             on_cleanup_runtime()
         threading.Thread(target=lambda: (time.sleep(0.35), os._exit(0)), daemon=True).start()
         return {"ok": True}
+
+
+def create_shell_app(
+    shell_cfg: AppShellConfig,
+    *,
+    src_dir: Path,
+    base_dir: Path,
+    data_dir: Path,
+    config_file: Path,
+    static_dir: Path,
+    adapter: Any,
+    job_mgr: Any,
+    cfg: Dict[str, Any],
+    runtime_state: Dict[str, Any],
+    startup_build_id: str,
+    on_open_gui: Optional[Callable[[str], Any]] = None,
+    on_cleanup_runtime: Optional[Callable[[], Any]] = None,
+) -> FastAPI:
+    """Create FastAPI app with common health, accounts, runtime control, and Win32 system endpoints."""
+    api = FastAPI(title=shell_cfg.app_title, version="1.0.0")
+    api.state.adapter = adapter
+    api.state.job_mgr = job_mgr
+    api.state.config = cfg
+    cfg_lock = threading.Lock()
+
+    if static_dir.is_dir():
+        api.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+
+    @api.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse, include_in_schema=False)
+    def index_page():
+        index_file = static_dir / "index.html"
+        if not index_file.is_file():
+            raise HTTPException(status_code=500, detail="Frontend index.html missing")
+        return HTMLResponse(
+            index_file.read_text(encoding="utf-8"),
+            headers={"Cache-Control": "no-store, max-age=0"},
+        )
+
+    def _is_loopback(request: Optional[Request]) -> bool:
+        host = str(request.client.host or "").strip().lower() if (request is not None and request.client is not None) else ""
+        return host in {"127.0.0.1", "::1", "localhost", "testclient"}
+
+    def _persist_local_overrides(updates: Dict[str, Any]) -> Dict[str, Any]:
+        with cfg_lock:
+            for k, v in updates.items():
+                if k in shell_cfg.local_override_keys:
+                    cfg[k] = v
+            local_path = data_dir / "local_config.json"
+            existing = safe_read_json(local_path)
+            payload = dict(existing) if isinstance(existing, dict) else {}
+            for k in shell_cfg.local_override_keys:
+                if k in cfg:
+                    payload[k] = cfg[k]
+            atomic_write_json(local_path, payload)
+            return {k: cfg.get(k) for k in shell_cfg.local_override_keys if k in cfg}
+
+    _register_health_and_account_routes(
+        api,
+        shell_cfg=shell_cfg,
+        src_dir=src_dir,
+        adapter=adapter,
+        job_mgr=job_mgr,
+        cfg=cfg,
+        cfg_lock=cfg_lock,
+        runtime_state=runtime_state,
+        startup_build_id=startup_build_id,
+        persist_local_overrides=_persist_local_overrides,
+    )
+    _register_runtime_and_system_routes(
+        api,
+        shell_cfg=shell_cfg,
+        data_dir=data_dir,
+        adapter=adapter,
+        job_mgr=job_mgr,
+        runtime_state=runtime_state,
+        is_loopback=_is_loopback,
+        on_open_gui=on_open_gui,
+        on_cleanup_runtime=on_cleanup_runtime,
+    )
 
     api._persist_local_overrides = _persist_local_overrides  # type: ignore[attr-defined]
     return api
@@ -544,6 +596,7 @@ def launch_edge_app(url: str, *, app_title: str, data_dir: Path, log_fn: Callabl
                 "--no-default-browser-check",
                 "--disable-extensions",
                 "--disable-background-mode",
+                "--disable-component-update",
                 "--new-window",
                 "--window-size=1420,920",
             ]

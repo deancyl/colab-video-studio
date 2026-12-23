@@ -397,7 +397,7 @@ def ensure_dependencies() -> None:
 
     if missing:
         print(f"[setup] Installing missing packages (preserving preinstalled torch): {missing}", flush=True)
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *missing])
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *missing], timeout=300)
 
 
 def select_tile_size(
@@ -845,7 +845,7 @@ def probe_video_local(video_path: Path) -> Dict[str, Any]:
         "-show_streams",
         str(video_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True)
+    proc = subprocess.run(cmd, capture_output=True, timeout=60)
     if proc.returncode != 0:
         raise RuntimeError(f"ffprobe failed: {_safe_decode(proc.stderr)}")
     info = json.loads(_safe_decode(proc.stdout) or "{}")
@@ -901,7 +901,7 @@ def select_video_encoder(ffmpeg_bin: str, codec: str, crf: int) -> Tuple[str, Li
         "null",
         "-",
     ]
-    proc = subprocess.run(probe_cmd, capture_output=True)
+    proc = subprocess.run(probe_cmd, capture_output=True, timeout=30)
     if proc.returncode == 0:
         return nvenc_name, ["-c:v", nvenc_name, "-preset", "p5", "-cq", str(crf), "-pix_fmt", "yuv420p"]
     return sw_name, ["-c:v", sw_name, "-preset", "veryfast", "-crf", str(crf), "-pix_fmt", "yuv420p"]
@@ -1314,7 +1314,7 @@ def _run_enhancement_pipeline(
                 "+faststart",
                 str(tmp_final),
             ]
-            pr = subprocess.run(cmd_copy, capture_output=True)
+            pr = subprocess.run(cmd_copy, capture_output=True, timeout=900)
             if pr.returncode == 0:
                 audio_mode = "copy"
             else:
@@ -1342,7 +1342,7 @@ def _run_enhancement_pipeline(
                     "+faststart",
                     str(tmp_final),
                 ]
-                pr2 = subprocess.run(cmd_aac, capture_output=True)
+                pr2 = subprocess.run(cmd_aac, capture_output=True, timeout=900)
                 if pr2.returncode != 0:
                     raise RuntimeError(f"Audio mux failed: {_safe_decode(pr2.stderr)}")
                 audio_mode = "aac_192k"

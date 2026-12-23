@@ -2,6 +2,33 @@
 
 本项目的所有重要变更都将记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.2.2] - 2026-12-24
+
+> 本版本源自全仓只读安全与工程健康自查，重点堵住了远端启动器可能无上限卡死、部分容错路径吞异常无日志、独立浏览器 profile 后台偷下数百 MB 模型/插件缓存等暗坑，并完成了核心超长函数的无痛拆解与跨工具模板统一收口。
+
+### Fixed（可靠性与可观测性加固）
+- **云端启动脚本补齐 90 秒硬超时，彻底杜绝“表面在跑、实则死等”**：
+  - *白话*：以前云端机器刚启动视频增强引擎时，如果启动脚本本身卡住，会一直傻等到整条云端通信超时才知道出事；现在超过 90 秒就会果断报错并进入自动重试或切换账号。
+  - *技术细节*：`src/modules/video_enhance/job_manager.py` 的 `_build_start_bootstrap_code()` 为远端 `subprocess.run([sys.executable, script], ...)` 补齐 `timeout=90`，显式捕获 `subprocess.TimeoutExpired` 并抛出 `RuntimeError('colab_video_enhance start timed out (>90s)')`。
+- **Pro 余额止损预检与托盘一键释放 GPU 告别静默吞报错**：
+  - *白话*：以前检查 Pro 剩余算力或点右下角托盘“释放云端 GPU”如果碰上网络波动失败，界面和日志里什么都不写，排障像猜谜；现在会把具体原因记入日志，同时不打断正常流程。
+  - *技术细节*：`src/core/runtime_pool.py` 的 `acquire_pro_session()` 在 `probe_fn` 异常时通过 `self._log()` 记录警告；`src/main.py` 的 `_release_all_gpu_from_tray()` 将 3 处 `except Exception: pass` 改为输出带 `[tray]` 前缀的诊断日志至 `logs/stdio.log`。
+
+### Added（磁盘空间治理与防膨胀）
+- **遏制独立桌面窗口后台偷下数百 MB 浏览器组件与模型缓存**：
+  - *白话*：之前每用独立 Edge/Chrome 窗口打开软件，浏览器会在 `data/edge-profile/` 下自动拉取 350+ MB 的 `component_crx_cache` 和 `ProvenanceData/*.ort` 本地模型，占满硬盘；现在启动时默认禁用后台组件更新，不影响任何本地页面和视频播放体验。
+  - *技术细节*：`src/core/desktop_shell.py` 的 `launch_edge_app()` 为 Edge/Chrome 启动参数追加 `--disable-component-update`。
+- **新增「只清缓存、绝不动登录态」的一键清理脚本**：
+  - *白话*：老用户想回收历史积累的几百 MB 浏览器缓存，现在可以直接跑 `scripts\clean_browser_cache.ps1`（默认 `-DryRun` 先预览大小，加 `-Apply` 执行清理），100% 保留 Google 登录态和偏好设置。
+  - *技术细节*：新增 `scripts/clean_browser_cache.ps1`（同时随便携包分发），严格采用白名单清理 `component_crx_cache`、`ProvenanceData`、`Default\Cache` 等 23 类可再生缓存目录，硬性保护 `Default\Network\Cookies`、`Preferences`、`Login Data`、`Local Storage`，遇文件锁优雅跳过并提示。
+
+### Changed（代码可维护性与统一底座）
+- **超长核心函数零契约变更拆解**：
+  - *白话*：把几个动辄两三百行的核心大函数按职责拆成小模块，功能、接口和界面行为 100% 不变，但以后修 Bug 和加功能更稳、更不容易牵一发动全身。
+  - *技术细节*：`src/core/desktop_shell.py` 将 `create_shell_app()` 拆为 `_register_health_and_account_routes()` 与 `_register_runtime_and_system_routes()`；`src/modules/video_enhance/router.py` 下沉 `_expand_and_probe_paths()` 与 `_cleanup_stale_staging_dirs()`；`src/modules/video_enhance/job_manager.py` 将 `_run_free_work_stealing()` 内嵌的 `_acct_worker` 提取为类方法 `_run_free_account_worker()`。
+- **共享底座纳入 `colab_mcp_client.py` 统一监管 & 回归测试扩容**：
+  - *技术细节*：新增 4 项红灯先行 TDD 单测（覆盖远端 `timeout=90`、Pro CCU 预检告警、`--disable-component-update` 与缓存清理脚本登录态保护），全量单元测试扩至 **25/25 PASS**，脱离本机工作区独立测试与全仓/便携包零 PII 门禁全部通过。
+
 ## [1.2.1] - 2026-12-18
 
 > 本版本基于全仓代码深度质量审计，重点修掉了 6 个会直接卡死或暗坑体验的真实 Bug，顺手补齐了 8 项流畅度/容错优化，让“抢卡 → 增强 → 紧急释卡 → 退出”整条链路真正丝滑闭环。

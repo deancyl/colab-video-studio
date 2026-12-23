@@ -142,25 +142,34 @@ def create_app(
 
 
 def _release_all_gpu_from_tray(app) -> None:
+    log_fn = getattr(app.state, "log_fn", None)
+
+    def _warn(msg: str) -> None:
+        if callable(log_fn):
+            log_fn(msg)
+        else:
+            print(msg, file=sys.stderr, flush=True)
+
     try:
         if hasattr(app.state.job_mgr, "cancel_all_and_release"):
             app.state.job_mgr.cancel_all_and_release()
-    except Exception:
-        pass
+    except Exception as exc:
+        _warn(f"[tray] 释放本地任务与会话失败: {exc}")
     try:
         acc_data = app.state.adapter.list_accounts(refresh_usage=False)
         for item in (acc_data.get("accounts") if isinstance(acc_data, dict) else []):
             if isinstance(item, dict) and item.get("account"):
+                acct_name = str(item["account"])
                 try:
                     app.state.adapter.stop_runtime(
-                        account=str(item["account"]),
+                        account=acct_name,
                         session_name=None,
                         stop_all_for_account=True,
                     )
-                except Exception:
-                    pass
-    except Exception:
-        pass
+                except Exception as exc:
+                    _warn(f"[tray] 停止账号 {acct_name} 云端运行时失败: {exc}")
+    except Exception as exc:
+        _warn(f"[tray] 拉取账号列表以释放 GPU 失败: {exc}")
 
 
 def main(argv: Optional[List[str]] = None) -> int:

@@ -35,6 +35,10 @@ try {
 
     New-Item -ItemType Directory -Path (Join-Path $StageDir "src") -Force | Out-Null
     Copy-Item (Join-Path $ScriptDir "src\*") -Destination (Join-Path $StageDir "src") -Recurse -Force
+    if (Test-Path (Join-Path $ScriptDir "scripts")) {
+        New-Item -ItemType Directory -Path (Join-Path $StageDir "scripts") -Force | Out-Null
+        Copy-Item (Join-Path $ScriptDir "scripts\*") -Destination (Join-Path $StageDir "scripts") -Recurse -Force
+    }
     Get-ChildItem -Path $StageDir -Filter "__pycache__" -Recurse -Directory | Remove-Item -Recurse -Force
 
     # 内置零个人数据的 colab-bridge 纯源码骨架（优先取工作区同级，回退取仓库内置 vendor）

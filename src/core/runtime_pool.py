@@ -939,8 +939,11 @@ class RuntimePoolMixin:
                                     f"🛡️ Pro 账号 {acct} 余额 {bal:.1f} CCU 低于止损红线 ({min_ccu_guard:.1f} CCU)，跳过以防烧穿额度。",
                                 )
                                 continue
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        self._log(
+                            job_id,
+                            f"⚠️ Pro 账号 {acct} 余额预检异常（{exc}），将继续尝试申请运行时。",
+                        )
 
                 warm_sess = (
                     str(warm_rt.get("session_name") or "")
